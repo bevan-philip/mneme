@@ -1,9 +1,24 @@
 use anki::card::CardId;
 use anki::collection::Collection;
+use anki::scheduler::parse_due_date_str;
 use anyhow::Result;
+use anyhow::bail;
 
-/// Make `cards` due in `days` (Anki's Set Due Date syntax).
-pub fn set_due(_col: &mut Collection, _cards: &[CardId], _days: &str) -> Result<()> {
+/// Make `cards` due in `days` (Anki's Set Due Date syntax), through
+/// rslib's `set_due_date` as the browser does. It parses `days` before
+/// touching anything, and logs each change as a manual review. Unlike the
+/// browser we pass no config key, so desktop's remembered default is left
+/// alone.
+pub fn set_due(col: &mut Collection, cards: &[CardId], days: &str) -> Result<()> {
+    let days = days.trim();
+    // rslib's own error for this is a bare `InvalidInput`; the examples are
+    // the hint desktop's dialog shows.
+    if parse_due_date_str(days).is_err() {
+        bail!(
+            "invalid days `{days}`: expected e.g. 0 (today), 1! (tomorrow, and set the interval to 1) or 3-7 (a random day 3 to 7 days away)"
+        );
+    }
+    col.set_due_date(cards, days, None)?;
     Ok(())
 }
 
@@ -44,4 +59,65 @@ pub fn reposition(_col: &mut Collection, _cards: &[CardId], options: Reposition)
 /// The summary line printed after `reposition`.
 pub fn describe_reposition(moved: usize, total: usize) -> String {
     format!("repositioned {moved} of {total} card(s)")
+}
+
+#[cfg(test)]
+mod tests {
+    use anki::collection::CollectionBuilder;
+    use anki::search::SortMode;
+
+    use super::*;
+
+    /// Three Basic notes' new cards in a fresh in-memory collection, in the
+    /// order they were added.
+    fn new_cards() -> (Collection, Vec<CardId>) {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        col.get_or_create_normal_deck("Default").unwrap();
+        for front in ["one", "two", "three"] {
+            let fields = vec![
+                ("Front".to_string(), front.to_string()),
+                ("Back".to_string(), "back".to_string()),
+            ];
+            crate::cards::add(
+                &mut col,
+                "Basic",
+                "Default",
+                &fields,
+                &[],
+                crate::cards::Duplicates::Warn,
+            )
+            .unwrap();
+        }
+        let cards = col.search_cards("", SortMode::NoOrder).unwrap();
+        (col, cards)
+    }
+
+    fn count(col: &mut Collection, search: &str) -> usize {
+        col.search_cards(search, SortMode::NoOrder).unwrap().len()
+    }
+
+    #[test]
+    fn set_due_makes_cards_review_cards_due_in_the_given_days() {
+        let (mut col, cards) = new_cards();
+        set_due(&mut col, &cards[..1], "0").unwrap();
+        set_due(&mut col, &cards[1..2], "3-7").unwrap();
+        set_due(&mut col, &cards[2..], " 10! ").unwrap();
+
+        assert_eq!(count(&mut col, "is:new"), 0);
+        assert_eq!(count(&mut col, "is:due"), 1);
+        assert_eq!(count(&mut col, "prop:due>=3 prop:due<=7"), 1);
+        assert_eq!(count(&mut col, "prop:due=10 prop:ivl=10"), 1);
+    }
+
+    #[test]
+    fn set_due_rejects_bad_days_without_changing_anything() {
+        let (mut col, cards) = new_cards();
+        let err = set_due(&mut col, &cards, "soon").unwrap_err();
+        assert!(
+            err.to_string().starts_with("invalid days `soon`: "),
+            "{err}"
+        );
+        assert!(set_due(&mut col, &cards, "-1").is_err());
+        assert_eq!(count(&mut col, "is:new"), 3);
+    }
 }
