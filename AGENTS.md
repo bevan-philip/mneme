@@ -299,3 +299,8 @@
   1.103 per anki's `package.json`); recompile it when bumping the pin.
   Desktop's `macos-dark-mode` class is left out: it depends on the OS
   theme, not Anki's.
+- `cards delete` deletes notes, as Anki's browser does (`remove_notes` on
+  the selected cards' notes), so every card of a selected card's note goes,
+  even ones the selection didn't match. Selection is `card_state`'s
+  (`resolve_cards`). Delete commands back up only with `--backup`, and
+  only once there's something to delete.
