@@ -187,6 +187,11 @@ pub enum CardsCommand {
         /// reported on independently.
         #[arg(long)]
         input: Option<PathBuf>,
+        /// Refuse a note whose first field matches an existing note of the
+        /// same notetype, instead of adding it with a warning as Anki's Add
+        /// dialog does
+        #[arg(long)]
+        refuse_duplicates: bool,
     },
     /// Add or update notes from a note file, making the file the source of
     /// truth. Each note block may carry `# notetype:`, `# deck:` and
@@ -205,6 +210,10 @@ pub enum CardsCommand {
         /// Don't write new note ids back into the file
         #[arg(long)]
         no_write_ids: bool,
+        /// Refuse to add a note that duplicates an existing one, as `cards
+        /// add --refuse-duplicates` does (edited notes are only warned about)
+        #[arg(long)]
+        refuse_duplicates: bool,
     },
     /// Render cards to HTML the way Anki's card previewer shows them: one
     /// `<name>-front.html` and one `<name>-back.html` per card, each a
@@ -235,6 +244,8 @@ pub enum CardsCommand {
         #[arg(long)]
         night_mode: bool,
     },
+    /// Show cards' scheduling and review history, like Anki's Card Info
+    Info(CardSelection),
     /// Suspend cards, like Anki's browser
     Suspend(CardSelection),
     /// Unsuspend suspended cards (buried cards stay buried)

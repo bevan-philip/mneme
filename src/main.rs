@@ -1,5 +1,6 @@
 mod ankiweb;
 mod backup;
+mod card_info;
 mod card_state;
 mod cards;
 mod cli;
@@ -190,19 +191,22 @@ fn run_cards_command(
         }
         CardsCommand::Edit { card_id, input } => {
             let text = read_text(&input)?;
-            cards::edit(col, card_id, &text)?;
+            let duplicate_of = cards::edit(col, card_id, &text)?;
             println!("updated card {card_id}");
+            warn_duplicates("", &duplicate_of);
         }
         CardsCommand::Add {
             notetype,
             deck,
             fields,
             input,
+            refuse_duplicates,
         } => {
+            let duplicates = cards::Duplicates::refused_if(refuse_duplicates);
             if let Some(path) = input {
                 let text = read_text(&path)?;
                 let parsed_notes = cards::parse_note_files_for_add(&text)?;
-                let outcomes = cards::add_many(col, &notetype, &deck, &parsed_notes)?;
+                let outcomes = cards::add_many(col, &notetype, &deck, &parsed_notes, duplicates)?;
 
                 let mut failed = 0;
                 for (idx, outcome) in outcomes.iter().enumerate() {
@@ -210,11 +214,13 @@ fn run_cards_command(
                         cards::NoteOutcome::Added {
                             note_id,
                             card_count,
+                            duplicate_of,
                         } => {
                             println!(
                                 "note {}: added as {note_id} ({card_count} card(s))",
                                 idx + 1
                             );
+                            warn_duplicates(&format!("note {}: ", idx + 1), duplicate_of);
                         }
                         cards::NoteOutcome::Failed { error } => {
                             failed += 1;
@@ -227,8 +233,12 @@ fn run_cards_command(
                 }
             } else if !fields.is_empty() {
                 let fields = cards::parse_field_args(&fields)?;
-                let (note_id, card_count) = cards::add(col, &notetype, &deck, &fields, &[])?;
-                println!("added note {note_id} ({card_count} card(s))");
+                let added = cards::add(col, &notetype, &deck, &fields, &[], duplicates)?;
+                println!(
+                    "added note {} ({} card(s))",
+                    added.note_id, added.card_count
+                );
+                warn_duplicates("", &added.duplicate_of);
             } else {
                 anyhow::bail!("provide either --field NAME=VALUE or --input FILE");
             }
@@ -237,10 +247,12 @@ fn run_cards_command(
             input,
             create_deck,
             no_write_ids,
+            refuse_duplicates,
         } => {
             let text = read_text(&input)?;
             let notes = sync::parse_sync_file(&text)?;
-            let outcomes = sync::sync(col, &notes, create_deck)?;
+            let duplicates = cards::Duplicates::refused_if(refuse_duplicates);
+            let outcomes = sync::sync(col, &notes, create_deck, duplicates)?;
 
             let (mut added, mut updated, mut unchanged, mut failed) = (0, 0, 0, 0);
             for (idx, outcome) in outcomes.iter().enumerate() {
@@ -248,16 +260,22 @@ fn run_cards_command(
                     sync::SyncOutcome::Added {
                         note_id,
                         card_count,
+                        duplicate_of,
                     } => {
                         added += 1;
                         println!(
                             "note {}: added as {note_id} ({card_count} card(s))",
                             idx + 1
                         );
+                        warn_duplicates(&format!("note {}: ", idx + 1), duplicate_of);
                     }
-                    sync::SyncOutcome::Updated { note_id } => {
+                    sync::SyncOutcome::Updated {
+                        note_id,
+                        duplicate_of,
+                    } => {
                         updated += 1;
                         println!("note {}: updated {note_id}", idx + 1);
+                        warn_duplicates(&format!("note {}: ", idx + 1), duplicate_of);
                     }
                     sync::SyncOutcome::Unchanged { .. } => unchanged += 1,
                     sync::SyncOutcome::Failed { error } => {
@@ -321,6 +339,11 @@ fn run_cards_command(
                 println!("wrote {}", mathjax_dir.display());
             }
         }
+        CardsCommand::Info(cards) => {
+            let card_ids =
+                card_state::resolve_cards(col, &cards.card_ids, cards.search.as_deref())?;
+            print!("{}", card_info::card_info(col, &card_ids)?);
+        }
         CardsCommand::Suspend(cards) => {
             change_card_state(col, &cards, card_state::StateChange::Suspend)?
         }
@@ -348,6 +371,16 @@ fn run_cards_command(
         }
     }
     Ok(())
+}
+
+/// Warn, after `prefix`, that a note duplicates `duplicate_of` (if any).
+fn warn_duplicates(prefix: &str, duplicate_of: &[i64]) {
+    if !duplicate_of.is_empty() {
+        eprintln!(
+            "warning: {prefix}{}",
+            cards::describe_duplicates(duplicate_of)
+        );
+    }
 }
 
 /// Back up the collection when `backup` is set, as the `backup` command

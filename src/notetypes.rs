@@ -418,8 +418,24 @@ mod tests {
             ("Back".to_string(), "back".to_string()),
         ];
         let reversed = "Basic (and reversed card)";
-        crate::cards::add(&mut col, reversed, "Default", &fields, &[]).unwrap();
-        crate::cards::add(&mut col, "Basic", "Default", &fields, &[]).unwrap();
+        crate::cards::add(
+            &mut col,
+            reversed,
+            "Default",
+            &fields,
+            &[],
+            crate::cards::Duplicates::Warn,
+        )
+        .unwrap();
+        crate::cards::add(
+            &mut col,
+            "Basic",
+            "Default",
+            &fields,
+            &[],
+            crate::cards::Duplicates::Warn,
+        )
+        .unwrap();
         let schema = |col: &Collection| col.sync_meta().unwrap().schema;
         let before = schema(&col);
         std::thread::sleep(std::time::Duration::from_millis(5));

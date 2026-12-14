@@ -145,7 +145,15 @@ mod tests {
                 ("Front".to_string(), front.to_string()),
                 ("Back".to_string(), "back".to_string()),
             ];
-            crate::cards::add(&mut col, "Basic", "Default", &fields, &[]).unwrap();
+            crate::cards::add(
+                &mut col,
+                "Basic",
+                "Default",
+                &fields,
+                &[],
+                crate::cards::Duplicates::Warn,
+            )
+            .unwrap();
         }
         let cards = col.search_cards("", SortMode::NoOrder).unwrap();
         (col, cards)
