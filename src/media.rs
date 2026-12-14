@@ -2,8 +2,10 @@ use std::path::Path;
 
 use anki::collection::Collection;
 use anki::services::CardRenderingService as _;
+use anki::services::MediaService;
 use anki_proto::generic;
 use anki_proto::media::CheckMediaResponse;
+use anki_proto::media::TrashMediaFilesRequest;
 use anyhow::Context;
 use anyhow::Result;
 
@@ -81,23 +83,41 @@ fn encode_uri(text: &str) -> String {
     out
 }
 
-/// Check the media folder against the notes that use it.
-pub fn check(_col: &mut Collection) -> Result<CheckMediaResponse> {
-    Ok(CheckMediaResponse::default())
+/// Check the media folder against the notes that use it: rslib's
+/// `check_media`, the service call behind desktop's Check Media, including
+/// the report it shows.
+pub fn check(col: &mut Collection) -> Result<CheckMediaResponse> {
+    Ok(col.check_media()?)
 }
 
-/// The report printed after `check`.
+/// Desktop's Check Media report, then the notes that use missing files
+/// (which desktop only offers to tag), so they can be found with `nid:`.
 pub fn describe_check(response: &CheckMediaResponse) -> String {
-    response.report.clone()
+    let mut out = response.report.trim_end().to_string();
+    out.push('\n');
+    if !response.missing_media_notes.is_empty() {
+        let ids: Vec<String> = response
+            .missing_media_notes
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        out.push_str(&format!("\nnotes using missing files: {}\n", ids.join(" ")));
+    }
+    out
 }
 
-/// Move `files` to the media trash.
-pub fn trash(_col: &mut Collection, _files: &[String]) -> Result<()> {
+/// Move `files` to the media trash, as Check Media's Delete Unused does.
+pub fn trash(col: &mut Collection, files: &[String]) -> Result<()> {
+    col.trash_media_files(TrashMediaFilesRequest {
+        fnames: files.to_vec(),
+    })?;
     Ok(())
 }
 
-/// Put back every file in the media trash.
-pub fn restore_trash(_col: &mut Collection) -> Result<()> {
+/// Put back every file in the media trash, as Check Media's Restore
+/// Deleted does.
+pub fn restore_trash(col: &mut Collection) -> Result<()> {
+    MediaService::restore_trash(col)?;
     Ok(())
 }
 
@@ -148,6 +168,55 @@ mod tests {
             field_reference(&mut col, "my cat & \u{e9}.png").unwrap(),
             "<img src=\"my cat & \u{e9}.png\">"
         );
+    }
+
+    #[test]
+    fn checks_trashes_and_restores_media_like_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut col = CollectionBuilder::new(dir.path().join("collection.anki2"))
+            .with_desktop_media_paths()
+            .build()
+            .unwrap();
+        let media = dir.path().join("collection.media");
+        col.get_or_create_normal_deck("Default").unwrap();
+        add_file(&mut col, "used.png", b"used").unwrap();
+        add_file(&mut col, "unused.png", b"unused").unwrap();
+        let fields = vec![
+            (
+                "Front".to_string(),
+                r#"<img src="used.png"><img src="missing.png">"#.to_string(),
+            ),
+            ("Back".to_string(), "back".to_string()),
+        ];
+        let nid = crate::cards::add(
+            &mut col,
+            "Basic",
+            "Default",
+            &fields,
+            &[],
+            crate::cards::Duplicates::Warn,
+        )
+        .unwrap()
+        .note_id;
+
+        let report = check(&mut col).unwrap();
+        assert_eq!(report.unused, vec!["unused.png".to_string()]);
+        assert_eq!(report.missing, vec!["missing.png".to_string()]);
+        assert_eq!(report.missing_media_notes, vec![nid]);
+        let described = describe_check(&report);
+        assert!(described.contains("Missing: missing.png"), "{described}");
+        assert!(described.contains("Unused: unused.png"), "{described}");
+        assert!(described.ends_with(&format!("\nnotes using missing files: {nid}\n")));
+
+        trash(&mut col, &report.unused).unwrap();
+        assert!(!media.join("unused.png").exists());
+        let report = check(&mut col).unwrap();
+        assert!(report.unused.is_empty());
+        assert!(report.have_trash);
+
+        restore_trash(&mut col).unwrap();
+        assert_eq!(std::fs::read(media.join("unused.png")).unwrap(), b"unused");
+        assert!(media.join("used.png").exists());
     }
 
     #[test]

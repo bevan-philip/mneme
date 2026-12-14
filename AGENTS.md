@@ -356,3 +356,10 @@
   `%20`-style encoding is only for the editor's webview: a field holding
   it shows up as a missing file in Check Media. Re-check both when bumping
   the pin.
+- `media check`/`restore-trash` call rslib's `MediaService` trait methods
+  (`check_media`, `trash_media_files`, `restore_trash`), the backend
+  service calls desktop's Check Media makes, so the report is desktop's
+  own text. `check_media` isn't read-only: like desktop's it can rename
+  invalidly named files (and the notes using them) and extract inlined
+  images. `--delete-unused` moves files to Anki's media trash, which
+  `restore-trash` (or desktop) can undo.
