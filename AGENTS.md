@@ -313,3 +313,13 @@
   a one-way full sync that `sync` refuses; the output says to sync from
   desktop and upload. Deleting the only notetype is refused, as desktop
   does, since rslib would silently add a stock Basic in its place.
+- `cards add`, `cards edit` and `cards sync` warn when a note duplicates
+  another (`cards::check_duplicate`), as desktop's Add dialog and editor
+  do, and still write it. "Duplicate" is rslib's `note_fields_check`: same
+  notetype, same first field with HTML stripped. The notes named come from
+  the `dupe:` search (`SearchNode::Duplicates`). `--refuse-duplicates`
+  makes an *added* duplicate a per-note failure instead, for agents
+  re-running a file that lost its `# nid:` lines; edits are only ever
+  warned about, and `sync` only checks notes whose fields changed. The
+  check runs per note at add time, not during validation, so it also
+  catches a note duplicating one added earlier in the same batch.

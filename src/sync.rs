@@ -469,6 +469,41 @@ mod tests {
     }
 
     #[test]
+    fn flags_new_and_edited_notes_that_duplicate_others() {
+        let mut col = col_with_deck("Spanish");
+        let (outcomes, written) = sync_text(&mut col, TWO_NOTES, false);
+        let SyncOutcome::Added { note_id: hola, .. } = outcomes[0] else {
+            panic!("{outcomes:?}");
+        };
+
+        // The same file again, without the ids written back: both blocks
+        // are new, and both duplicate the notes the first sync added.
+        let notes = parse_sync_file(TWO_NOTES).unwrap();
+        let outcomes = sync(&mut col, &notes, false, Duplicates::Refuse).unwrap();
+        assert!(outcomes.iter().all(|o| matches!(
+            o,
+            SyncOutcome::Failed { error } if error.starts_with("duplicate of note ")
+        )));
+        let outcomes = sync(&mut col, &notes, false, Duplicates::Warn).unwrap();
+        assert!(outcomes.iter().all(|o| matches!(
+            o,
+            SyncOutcome::Added { duplicate_of, .. } if duplicate_of.len() == 1
+        )));
+        assert_eq!(col.search_notes_unordered("").unwrap().len(), 4);
+
+        // An edit is only ever flagged, even when duplicates are refused.
+        let edited = written.replace("adios", "hola");
+        let notes = parse_sync_file(&edited).unwrap();
+        let outcomes = sync(&mut col, &notes, false, Duplicates::Refuse).unwrap();
+        assert!(matches!(&outcomes[0], SyncOutcome::Unchanged { .. }));
+        let SyncOutcome::Updated { duplicate_of, .. } = &outcomes[1] else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!(duplicate_of.len(), 2);
+        assert!(duplicate_of.contains(&hola));
+    }
+
+    #[test]
     fn write_back_preserves_every_other_byte() {
         let mut col = col_with_deck("Spanish");
         let (_, written) = sync_text(&mut col, TWO_NOTES, false);
