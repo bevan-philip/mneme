@@ -56,12 +56,23 @@ pub fn resolve_cards(
     card_ids: &[i64],
     search: Option<&str>,
 ) -> Result<Vec<CardId>> {
+    resolve_cards_sorted(col, card_ids, search, SortMode::NoOrder)
+}
+
+/// `resolve_cards`, with a search's matches in `order`; explicit ids keep
+/// the order they were given in.
+pub fn resolve_cards_sorted(
+    col: &mut Collection,
+    card_ids: &[i64],
+    search: Option<&str>,
+    order: SortMode,
+) -> Result<Vec<CardId>> {
     match search {
         Some(search) => {
             if search.trim().is_empty() {
                 bail!("--search must not be empty (it would match every card)");
             }
-            Ok(col.search_cards(search, SortMode::NoOrder)?)
+            Ok(col.search_cards(search, order)?)
         }
         None => {
             if card_ids.is_empty() {

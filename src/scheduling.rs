@@ -1,6 +1,9 @@
+use anki::browser_table::Column;
 use anki::card::CardId;
 use anki::collection::Collection;
+use anki::scheduler::new::NewCardDueOrder;
 use anki::scheduler::parse_due_date_str;
+use anki::search::SortMode;
 use anyhow::Result;
 use anyhow::bail;
 
@@ -53,21 +56,88 @@ pub struct Reposition {
     pub shift: bool,
 }
 
+/// Search order for `reposition`: the browser's Due column, which sorts new
+/// cards by their position in the queue.
+pub const QUEUE_ORDER: SortMode = SortMode::Builtin {
+    column: Column::Due,
+    reverse: false,
+};
+
 /// Move the new cards among `cards` in the new-card queue, returning how
-/// many moved.
-pub fn reposition(_col: &mut Collection, _cards: &[CardId], options: Reposition) -> Result<usize> {
-    let _ = (
-        options.start,
-        options.step,
-        options.randomize,
-        options.shift,
-    );
-    Ok(0)
+/// many moved; other cards are skipped. Unless randomized, positions are
+/// handed out in the order of `cards`, one step per note, so a skipped
+/// card's note still takes its slot (as in desktop's browser, which passes
+/// its selection in display order). This is rslib's `sort_cards`, as
+/// desktop's browser calls it, which also saves `randomize` and `shift` as
+/// the Reposition dialog's defaults (there's no public way not to).
+pub fn reposition(col: &mut Collection, cards: &[CardId], options: Reposition) -> Result<usize> {
+    if options.step == 0 {
+        bail!("--step must be at least 1");
+    }
+    check_positions(col, cards.len(), options)?;
+    let order = if options.randomize {
+        NewCardDueOrder::Random
+    } else {
+        NewCardDueOrder::Preserve
+    };
+    Ok(col
+        .sort_cards(cards, options.start, options.step, order, options.shift)?
+        .output)
+}
+
+/// The highest new-card position rslib can store: it computes positions as
+/// unchecked `u32`s and casts them to `i32`, so anything past this wraps to
+/// a negative position (or panics in a debug build).
+const MAX_POSITION: u64 = i32::MAX as u64;
+
+/// Refuse a reposition whose positions wouldn't fit, before anything is
+/// written: the last position handed out (one per note, so at most one per
+/// card), and, with `shift`, every new card at or after `start` moved along
+/// by `step` per card, as rslib's `shift_existing_cards` does.
+fn check_positions(col: &mut Collection, card_count: usize, options: Reposition) -> Result<()> {
+    let count = card_count as u64;
+    let step = u64::from(options.step);
+    let last = u64::from(options.start) + step * count.saturating_sub(1);
+    if last > MAX_POSITION {
+        bail!(
+            "positions would go past {MAX_POSITION}, the highest Anki can store; \
+             use a smaller --start or --step, or fewer cards"
+        );
+    }
+    if options.shift {
+        let shift_by = step * count;
+        let pushed_too_far = shift_by > MAX_POSITION
+            || !col
+                .search_cards(
+                    format!(
+                        "is:new prop:pos>={} prop:pos>{}",
+                        options.start,
+                        MAX_POSITION - shift_by
+                    )
+                    .as_str(),
+                    SortMode::NoOrder,
+                )?
+                .is_empty();
+        if pushed_too_far {
+            bail!(
+                "--shift would move new cards past position {MAX_POSITION}, the highest Anki \
+                 can store; use a smaller --step, or fewer cards"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The summary line printed after `reposition`.
 pub fn describe_reposition(moved: usize, total: usize) -> String {
-    format!("repositioned {moved} of {total} card(s)")
+    if moved == total {
+        format!("repositioned {moved} card(s)")
+    } else {
+        format!(
+            "repositioned {moved} of {total} card(s); {} not new",
+            total - moved
+        )
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +220,87 @@ mod tests {
         assert_eq!(count(&mut col, "is:new"), 3);
         assert_eq!(count(&mut col, &format!("cid:{} prop:pos=2", cards[1])), 1);
         assert_eq!(count(&mut col, &format!("cid:{} prop:reps=0", cards[1])), 1);
+    }
+
+    fn positions(col: &mut Collection, cards: &[CardId]) -> Vec<Option<i32>> {
+        cards
+            .iter()
+            .map(|&cid| col.card_stats(cid).unwrap().due_position)
+            .collect()
+    }
+
+    fn at(start: u32, step: u32) -> Reposition {
+        Reposition {
+            start,
+            step,
+            randomize: false,
+            shift: false,
+        }
+    }
+
+    #[test]
+    fn reposition_moves_new_cards_and_skips_the_rest() {
+        let (mut col, cards) = new_cards();
+        review(&mut col, &cards[1..2]);
+
+        // Positions follow the order given; the reviewed card keeps its
+        // own (card info shows its original position) but takes a slot.
+        let selection = [cards[2], cards[1], cards[0]];
+        assert_eq!(reposition(&mut col, &selection, at(10, 5)).unwrap(), 2);
+        assert_eq!(
+            positions(&mut col, &cards),
+            vec![Some(20), Some(2), Some(10)]
+        );
+        assert_eq!(
+            describe_reposition(2, 3),
+            "repositioned 2 of 3 card(s); 1 not new"
+        );
+        assert!(reposition(&mut col, &cards, at(1, 0)).is_err());
+    }
+
+    #[test]
+    fn reposition_can_shift_the_cards_already_there() {
+        let (mut col, cards) = new_cards();
+        let shift = Reposition {
+            shift: true,
+            ..at(1, 1)
+        };
+        reposition(&mut col, &cards[2..], shift).unwrap();
+        assert_eq!(positions(&mut col, &cards), vec![Some(2), Some(3), Some(1)]);
+    }
+
+    #[test]
+    fn a_search_for_repositioning_lists_cards_in_queue_order() {
+        let (mut col, cards) = new_cards();
+        reposition(&mut col, &[cards[2], cards[0], cards[1]], at(1, 1)).unwrap();
+        let found =
+            crate::card_state::resolve_cards_sorted(&mut col, &[], Some("is:new"), QUEUE_ORDER)
+                .unwrap();
+        assert_eq!(found, vec![cards[2], cards[0], cards[1]]);
+    }
+
+    #[test]
+    fn reposition_refuses_positions_past_what_anki_can_store() {
+        let (mut col, cards) = new_cards();
+        let max = i32::MAX as u32;
+
+        // The last of three cards would land one past the limit.
+        assert!(reposition(&mut col, &cards, at(max - 1, 1)).is_err());
+        assert!(reposition(&mut col, &cards[..1], at(max + 1, 1)).is_err());
+        assert_eq!(positions(&mut col, &cards), vec![Some(1), Some(2), Some(3)]);
+
+        // Right up to the limit is fine.
+        assert_eq!(reposition(&mut col, &cards, at(max - 2, 1)).unwrap(), 3);
+
+        // Shifting would push the card at the limit past it.
+        let shift = Reposition {
+            shift: true,
+            ..at(0, 1)
+        };
+        let err = reposition(&mut col, &cards[..1], shift).unwrap_err();
+        assert!(err.to_string().starts_with("--shift would move"), "{err}");
+        let max = Some(max as i32);
+        assert_eq!(positions(&mut col, &cards)[2], max);
     }
 
     #[test]

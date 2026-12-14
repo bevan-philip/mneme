@@ -331,3 +331,18 @@
   `Collection::tr` is crate-private). Dates are local `YYYY-MM-DD`. Like
   desktop, `card_stats` can write: it caches a missing `last_review_time`
   on the card.
+- `cards set-due/forget/reposition` (`scheduling.rs`) are the browser's
+  Set Due Date, Reset and Reposition: rslib's `set_due_date`,
+  `reschedule_cards_as_new` (with `log`, as pylib passes) and `sort_cards`.
+  The first two get no config key or context, so desktop's remembered
+  dialog defaults are untouched; `sort_cards` always saves `randomize`/
+  `shift` as Reposition's defaults, as the browser does. Unrandomized,
+  `sort_cards` hands out positions in the order of the ids it's given, one
+  per note, so a non-new card is skipped but still takes its slot.
+  Explicit ids keep the order typed; `--search` results are sorted by the
+  browser's Due column (`QUEUE_ORDER`), i.e. current queue order. Card info
+  shows a reviewed card's *original* position, not a current one.
+  `sort_cards` computes positions as unchecked `u32` and stores them as
+  `i32`, so `--start`/`--step` carry desktop's dialog limits and
+  `check_positions` refuses anything (shifted cards included) that would
+  pass `i32::MAX` before writing.

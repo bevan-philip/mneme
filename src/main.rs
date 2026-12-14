@@ -393,8 +393,12 @@ fn run_cards_command(
             randomize,
             shift,
         } => {
-            let card_ids =
-                card_state::resolve_cards(col, &cards.card_ids, cards.search.as_deref())?;
+            let card_ids = card_state::resolve_cards_sorted(
+                col,
+                &cards.card_ids,
+                cards.search.as_deref(),
+                scheduling::QUEUE_ORDER,
+            )?;
             let options = scheduling::Reposition {
                 start,
                 step,

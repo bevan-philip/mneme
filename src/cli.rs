@@ -291,13 +291,16 @@ pub enum CardsCommand {
     Reposition {
         #[command(flatten)]
         cards: CardSelection,
-        /// Position to give the first card
-        #[arg(long)]
+        /// Position to give the first card (0 to 1000000, as desktop's dialog
+        /// allows)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=1_000_000))]
         start: u32,
-        /// How far apart consecutive cards are placed
-        #[arg(long, default_value_t = 1)]
+        /// How far apart consecutive cards are placed (1 to 10000, as
+        /// desktop's dialog allows)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=10_000))]
         step: u32,
-        /// Place the cards in random order instead of their current order
+        /// Place the cards in random order, instead of the order the card
+        /// ids are given in, or a search's cards in their current queue order
         #[arg(long)]
         randomize: bool,
         /// Move the new cards already at or after --start along to make room
