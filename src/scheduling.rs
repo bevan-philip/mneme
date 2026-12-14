@@ -29,9 +29,18 @@ pub struct Forget {
     pub reset_counts: bool,
 }
 
-/// Turn `cards` back into new cards.
-pub fn forget(_col: &mut Collection, _cards: &[CardId], options: Forget) -> Result<()> {
-    let _ = (options.restore_position, options.reset_counts);
+/// Turn `cards` back into new cards, through rslib's
+/// `reschedule_cards_as_new` with the arguments desktop's browser passes
+/// (`log`, so the reset shows in the card's history), except that no context
+/// is given, so desktop's remembered dialog defaults are left alone.
+pub fn forget(col: &mut Collection, cards: &[CardId], options: Forget) -> Result<()> {
+    col.reschedule_cards_as_new(
+        cards,
+        true,
+        options.restore_position,
+        options.reset_counts,
+        None,
+    )?;
     Ok(())
 }
 
@@ -107,6 +116,40 @@ mod tests {
         assert_eq!(count(&mut col, "is:due"), 1);
         assert_eq!(count(&mut col, "prop:due>=3 prop:due<=7"), 1);
         assert_eq!(count(&mut col, "prop:due=10 prop:ivl=10"), 1);
+    }
+
+    /// Review `cards` once (Good), so they have history to reset.
+    fn review(col: &mut Collection, cards: &[CardId]) {
+        // grade_now counts from 0: 2 is Good.
+        col.grade_now(cards, 2).unwrap();
+        col.grade_now(cards, 2).unwrap();
+    }
+
+    #[test]
+    fn forget_resets_cards_to_new_at_the_end_of_the_queue() {
+        let (mut col, cards) = new_cards();
+        review(&mut col, &cards[..2]);
+        assert_eq!(count(&mut col, "is:new"), 1);
+
+        let plain = Forget {
+            restore_position: false,
+            reset_counts: false,
+        };
+        forget(&mut col, &cards[..1], plain).unwrap();
+        assert_eq!(count(&mut col, "is:new"), 2);
+        // Positions count from 1, so after the three added cards; its
+        // history is kept.
+        assert_eq!(count(&mut col, &format!("cid:{} prop:pos=4", cards[0])), 1);
+        assert_eq!(count(&mut col, &format!("cid:{} prop:reps=2", cards[0])), 1);
+
+        let full = Forget {
+            restore_position: true,
+            reset_counts: true,
+        };
+        forget(&mut col, &cards[1..2], full).unwrap();
+        assert_eq!(count(&mut col, "is:new"), 3);
+        assert_eq!(count(&mut col, &format!("cid:{} prop:pos=2", cards[1])), 1);
+        assert_eq!(count(&mut col, &format!("cid:{} prop:reps=0", cards[1])), 1);
     }
 
     #[test]
