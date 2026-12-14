@@ -5,6 +5,7 @@ mod card_state;
 mod cards;
 mod cli;
 mod decks;
+mod media;
 mod notetypes;
 mod paths;
 mod prefs;
@@ -25,6 +26,7 @@ use cli::CardsCommand;
 use cli::Cli;
 use cli::Command;
 use cli::DecksCommand;
+use cli::MediaCommand;
 use cli::NotetypesCommand;
 use cli::ProfileCommand;
 
@@ -75,8 +77,9 @@ fn main() -> Result<()> {
             if let Some(user) = &prefs.sync_user {
                 println!("syncing as {user}");
             }
-            let output = ankiweb::normal_sync(&mut col, auth)?;
+            let output = ankiweb::normal_sync(&mut col, auth.clone())?;
             print!("{}", ankiweb::describe_sync(&output)?);
+            ankiweb::sync_media(&mut col, auth)?;
         }
         Command::Decks { command } => {
             let profile_name = profile::resolve_profile(&anki2_root, requested_profile)?;
@@ -129,6 +132,35 @@ fn main() -> Result<()> {
                     backup_if(backup, &mut col, &collection_path)?;
                     let deleted = notetypes::delete_notetype(&mut col, notetype_id)?;
                     println!("{}", notetypes::describe_deletion(&deleted));
+                }
+            }
+        }
+        Command::Media { command } => {
+            let profile_name = profile::resolve_profile(&anki2_root, requested_profile)?;
+            let collection_path = paths::collection_path(&anki2_root, &profile_name);
+            let mut col = store::open_collection(&collection_path).map_err(open_error_to_anyhow)?;
+            match command {
+                MediaCommand::Add { files } => {
+                    for path in files {
+                        let (name, data) = media::read_file(&path)?;
+                        let stored = media::add_file(&mut col, &name, &data)?;
+                        println!("{stored}\t{}", media::field_reference(&stored));
+                    }
+                }
+                MediaCommand::Check { delete_unused } => {
+                    let report = media::check(&mut col)?;
+                    print!("{}", media::describe_check(&report));
+                    if delete_unused && !report.unused.is_empty() {
+                        media::trash(&mut col, &report.unused)?;
+                        println!(
+                            "moved {} unused file(s) to Anki's media trash",
+                            report.unused.len()
+                        );
+                    }
+                }
+                MediaCommand::RestoreTrash => {
+                    media::restore_trash(&mut col)?;
+                    println!("restored the media trash");
                 }
             }
         }

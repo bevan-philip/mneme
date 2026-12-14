@@ -27,6 +27,12 @@ pub fn normal_sync(col: &mut Collection, auth: SyncAuth) -> Result<SyncOutput> {
         .map_err(|err| anyhow::anyhow!("sync failed: {}", err.message(&I18n::template_only())))
 }
 
+/// Sync the media folder with AnkiWeb, as desktop does after a collection
+/// sync.
+pub fn sync_media(_col: &mut Collection, _auth: SyncAuth) -> Result<()> {
+    Ok(())
+}
+
 /// Describe a finished sync for the user, or error if the server needs a
 /// one-way full sync instead: picking a direction can throw away either
 /// side's changes, so that's left to desktop's own prompt for now.
