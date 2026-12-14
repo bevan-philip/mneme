@@ -308,3 +308,8 @@
   deck browser uses: child decks and every card in them go (a filtered
   deck's cards return home). The Default deck (id 1) is emptied, not
   removed.
+- `notetypes delete` is rslib's `remove_notetype`, which deletes the
+  notetype's notes and marks the schema modified, so the next sync must be
+  a one-way full sync that `sync` refuses; the output says to sync from
+  desktop and upload. Deleting the only notetype is refused, as desktop
+  does, since rslib would silently add a stock Basic in its place.
