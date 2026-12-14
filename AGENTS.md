@@ -323,3 +323,11 @@
   warned about, and `sync` only checks notes whose fields changed. The
   check runs per note at add time, not during validation, so it also
   catches a note duplicating one added earlier in the same batch.
+- `cards info` (`card_info.rs`) is rslib's `card_stats`, the call behind
+  desktop's Card Info, rendered with the rows and conditions of
+  `ts/routes/card-info/lib.ts` and `Revlog.svelte`. Labels are fixed
+  English `key: value` lines for parsing, and time spans use rslib's
+  `time_span` with `I18n::template_only()` (English, because
+  `Collection::tr` is crate-private). Dates are local `YYYY-MM-DD`. Like
+  desktop, `card_stats` can write: it caches a missing `last_review_time`
+  on the card.
