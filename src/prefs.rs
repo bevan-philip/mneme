@@ -28,6 +28,16 @@ pub struct SyncPrefs {
     pub custom_sync_url: Option<String>,
     #[serde(rename = "networkTimeout")]
     pub network_timeout: Option<u32>,
+    /// Desktop's "Synchronize audio and images too" preference.
+    #[serde(rename = "syncMedia")]
+    pub sync_media: Option<bool>,
+}
+
+impl SyncPrefs {
+    /// Desktop's `media_syncing_enabled()`: on unless turned off.
+    pub fn media_syncing_enabled(&self) -> bool {
+        self.sync_media.unwrap_or(true)
+    }
 }
 
 /// Desktop's `network_timeout()` fallback.
@@ -133,8 +143,23 @@ mod tests {
                 current_sync_url: None,
                 custom_sync_url: None,
                 network_timeout: Some(90),
+                sync_media: None,
             }
         );
+        // Absent means on, as desktop's `profile.get("syncMedia", True)`.
+        assert!(
+            parse_sync_prefs(DESKTOP_PROFILE)
+                .unwrap()
+                .media_syncing_enabled()
+        );
+    }
+
+    #[test]
+    fn reads_media_syncing_turned_off() {
+        // `pickle.dumps({"syncKey": "k", "syncMedia": False}, protocol=4)`.
+        let prefs = parse_sync_prefs(b"\x80\x04\x95\x20\x00\x00\x00\x00\x00\x00\x00\x7d\x94\x28\x8c\x07\x73\x79\x6e\x63\x4b\x65\x79\x94\x8c\x01\x6b\x94\x8c\x09\x73\x79\x6e\x63\x4d\x65\x64\x69\x61\x94\x89\x75\x2e").unwrap();
+        assert_eq!(prefs.sync_media, Some(false));
+        assert!(!prefs.media_syncing_enabled());
     }
 
     #[test]

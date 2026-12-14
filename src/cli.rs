@@ -56,8 +56,9 @@ pub enum Command {
     /// Copy the collection file to a scratch backup location
     Backup,
     /// Two-way sync with AnkiWeb, using the login Anki desktop saved for
-    /// this profile. Backs up first. Doesn't sync media, and stops without
-    /// changing anything if AnkiWeb asks for a one-way full sync.
+    /// this profile. Backs up first, and stops without changing anything if
+    /// AnkiWeb asks for a one-way full sync. Then syncs media, as desktop
+    /// does, unless this profile has media syncing turned off.
     Sync,
 }
 

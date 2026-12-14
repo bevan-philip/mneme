@@ -204,7 +204,8 @@
   a two-way merge in one transaction that rslib rolls back on error. When
   AnkiWeb answers `FullSyncRequired`, rslib hasn't changed anything, and we
   error rather than pick a direction (`full_upload`/`full_download` can
-  each discard the other side's changes). Media isn't synced. Building
+  each discard the other side's changes). Media is synced afterwards (see
+  below). Building
   needs `protoc` (for `anki_proto`), and HTTPS needs the `anki` crate's
   `rustls` feature: rslib's reqwest is `default-features = false`, so
   without it everything compiles but every request fails at runtime.
@@ -363,3 +364,11 @@
   invalidly named files (and the notes using them) and extract inlined
   images. `--delete-unused` moves files to Anki's media trash, which
   `restore-trash` (or desktop) can undo.
+- `sync` then syncs media with rslib's `MediaManager::sync_media`, as
+  desktop's backend does after a normal sync, unless the profile's
+  `syncMedia` pref (desktop's "Synchronize audio and images too", default
+  on) is off. Desktop passes the collection sync's `server_media_usn`, but
+  rslib keeps that field crate-private, so we pass `None` and the media
+  syncer fetches it itself, as desktop's standalone media sync does. Like
+  rslib's backend, it reuses the original auth, not a redirected endpoint.
+  `ankiweb.rs` tests it against the same in-process sync server.

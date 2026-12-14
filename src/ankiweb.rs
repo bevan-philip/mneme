@@ -1,4 +1,5 @@
 use anki::collection::Collection;
+use anki::error::AnkiError;
 use anki::prelude::I18n;
 use anki::sync::collection::normal::SyncActionRequired;
 use anki::sync::collection::normal::SyncOutput;
@@ -11,6 +12,28 @@ use anyhow::bail;
 /// exactly as desktop's Sync button does when no full sync is needed.
 /// rslib runs it in one transaction and rolls back on any error.
 pub fn normal_sync(col: &mut Collection, auth: SyncAuth) -> Result<SyncOutput> {
+    let (runtime, client) = runtime_and_client()?;
+    runtime
+        .block_on(col.normal_sync(auth, client))
+        .map_err(|err| sync_error("sync", &err))
+}
+
+/// Sync the media folder with AnkiWeb, as desktop does after a collection
+/// sync: rslib's `sync_media`, which uploads and downloads changed files.
+/// Desktop passes the server's media usn from the collection sync when it
+/// has one, but rslib keeps that private; without it the media syncer
+/// asks the server, as desktop's standalone media sync does.
+pub fn sync_media(col: &mut Collection, auth: SyncAuth) -> Result<()> {
+    let (runtime, client) = runtime_and_client()?;
+    let sync = col
+        .media()?
+        .sync_media(col.new_progress_handler(), auth, client, None);
+    runtime
+        .block_on(sync)
+        .map_err(|err| sync_error("media sync", &err))
+}
+
+fn runtime_and_client() -> Result<(tokio::runtime::Runtime, reqwest::Client)> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -20,17 +43,13 @@ pub fn normal_sync(col: &mut Collection, auth: SyncAuth) -> Result<SyncOutput> {
         .http1_only()
         .build()
         .context("failed to build the HTTP client for syncing")?;
-    // rslib's `Display` for sync errors is just the variant name; its
-    // `message` gives the same text desktop shows (e.g. a wrong login).
-    runtime
-        .block_on(col.normal_sync(auth, client))
-        .map_err(|err| anyhow::anyhow!("sync failed: {}", err.message(&I18n::template_only())))
+    Ok((runtime, client))
 }
 
-/// Sync the media folder with AnkiWeb, as desktop does after a collection
-/// sync.
-pub fn sync_media(_col: &mut Collection, _auth: SyncAuth) -> Result<()> {
-    Ok(())
+/// rslib's `Display` for sync errors is just the variant name; its
+/// `message` gives the same text desktop shows (e.g. a wrong login).
+fn sync_error(what: &str, err: &AnkiError) -> anyhow::Error {
+    anyhow::anyhow!("{what} failed: {}", err.message(&I18n::template_only()))
 }
 
 /// Describe a finished sync for the user, or error if the server needs a
@@ -150,6 +169,29 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    #[test]
+    fn media_sync_carries_files_between_collections() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = start_server(&dir.path().join("server"));
+        let open = |name: &str| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            CollectionBuilder::new(folder.join("collection.anki2"))
+                .with_desktop_media_paths()
+                .build()
+                .unwrap()
+        };
+
+        let mut col = open("local");
+        crate::media::add_file(&mut col, "cat.png", b"meow").unwrap();
+        sync_media(&mut col, auth(&endpoint)).unwrap();
+
+        let mut other = open("other");
+        sync_media(&mut other, auth(&endpoint)).unwrap();
+        let synced = dir.path().join("other/collection.media/cat.png");
+        assert_eq!(std::fs::read(synced).unwrap(), b"meow");
     }
 
     #[test]

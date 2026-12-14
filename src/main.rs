@@ -79,7 +79,12 @@ fn main() -> Result<()> {
             }
             let output = ankiweb::normal_sync(&mut col, auth.clone())?;
             print!("{}", ankiweb::describe_sync(&output)?);
-            ankiweb::sync_media(&mut col, auth)?;
+            if prefs.media_syncing_enabled() {
+                ankiweb::sync_media(&mut col, auth)?;
+                println!("synced media");
+            } else {
+                println!("media not synced (turned off in this profile's preferences)");
+            }
         }
         Command::Decks { command } => {
             let profile_name = profile::resolve_profile(&anki2_root, requested_profile)?;
