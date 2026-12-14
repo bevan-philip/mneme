@@ -35,21 +35,44 @@ pub struct DeckDeletion {
     pub name: String,
     pub child_decks: usize,
     pub cards: usize,
+    /// The Default deck can't be removed: rslib empties it and keeps it.
+    pub kept_default: bool,
 }
 
-/// The id of the deck named `name`.
-pub fn resolve_deck(_col: &Collection, _name: &str) -> Result<DeckId> {
-    bail!("not implemented")
+/// The id of the deck named `name`. A name that doesn't exist is an error,
+/// so a typo can't look like a successful no-op.
+pub fn resolve_deck(col: &Collection, name: &str) -> Result<DeckId> {
+    col.get_deck_id(name)?
+        .with_context(|| format!("no deck named `{name}`; see `decks list`"))
 }
 
-/// Delete a deck, its child decks and their cards.
-pub fn delete_deck(_col: &mut Collection, _did: DeckId) -> Result<DeckDeletion> {
-    bail!("not implemented")
+/// Delete a deck, its child decks and their cards, through the same rslib
+/// call as Anki's deck browser.
+pub fn delete_deck(col: &mut Collection, did: DeckId) -> Result<DeckDeletion> {
+    let decks = col.get_deck_and_child_names(did)?;
+    let cards = col.remove_decks_and_child_decks(&[did])?.output;
+    Ok(DeckDeletion {
+        name: decks[0].1.clone(),
+        child_decks: decks.len() - 1,
+        cards,
+        kept_default: did == DeckId(1),
+    })
 }
 
 /// The summary line printed after `delete_deck`.
-pub fn describe_deletion(_deletion: &DeckDeletion) -> String {
-    String::new()
+pub fn describe_deletion(deletion: &DeckDeletion) -> String {
+    let what = if deletion.kept_default {
+        format!(
+            "emptied deck {} (the Default deck can't be removed)",
+            deletion.name
+        )
+    } else {
+        format!("deleted deck {}", deletion.name)
+    };
+    format!(
+        "{what}, {} child deck(s) and {} card(s)",
+        deletion.child_decks, deletion.cards
+    )
 }
 
 /// Turn a deck tree into an indented listing, one deck per line.
@@ -100,6 +123,60 @@ mod tests {
 
         let listing = list_decks(&mut col).unwrap();
         assert_eq!(listing, "Parent\n  Child\n");
+    }
+
+    /// One Basic card in `deck`.
+    fn add_card(col: &mut Collection, deck: &str) {
+        let fields = vec![
+            ("Front".to_string(), deck.to_string()),
+            ("Back".to_string(), "back".to_string()),
+        ];
+        crate::cards::add(col, "Basic", deck, &fields, &[]).unwrap();
+    }
+
+    fn card_count(col: &mut Collection) -> usize {
+        col.search_cards("", anki::search::SortMode::NoOrder)
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn deletes_a_deck_with_its_children_and_their_cards() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        for deck in ["Parent", "Parent::Child", "Parent::Child::Leaf", "Other"] {
+            col.get_or_create_normal_deck(deck).unwrap();
+            add_card(&mut col, deck);
+        }
+
+        let did = resolve_deck(&col, "Parent").unwrap();
+        let deletion = delete_deck(&mut col, did).unwrap();
+
+        assert_eq!(
+            describe_deletion(&deletion),
+            "deleted deck Parent, 2 child deck(s) and 3 card(s)"
+        );
+        assert_eq!(list_decks(&mut col).unwrap(), "Other\n");
+        assert_eq!(card_count(&mut col), 1);
+    }
+
+    #[test]
+    fn deleting_the_default_deck_empties_it() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        add_card(&mut col, "Default");
+
+        let deletion = delete_deck(&mut col, DeckId(1)).unwrap();
+
+        assert!(deletion.kept_default);
+        assert_eq!(card_count(&mut col), 0);
+        assert!(col.get_deck_id("Default").unwrap().is_some());
+    }
+
+    #[test]
+    fn rejects_deleting_a_deck_that_does_not_exist() {
+        let col = CollectionBuilder::default().build().unwrap();
+
+        let err = resolve_deck(&col, "Missing").unwrap_err();
+        assert!(err.to_string().contains("no deck named"));
     }
 
     #[test]

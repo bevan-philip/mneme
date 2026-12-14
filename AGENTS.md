@@ -304,3 +304,7 @@
   even ones the selection didn't match. Selection is `card_state`'s
   (`resolve_cards`). Delete commands back up only with `--backup`, and
   only once there's something to delete.
+- `decks delete` is rslib's `remove_decks_and_child_decks`, as desktop's
+  deck browser uses: child decks and every card in them go (a filtered
+  deck's cards return home). The Default deck (id 1) is emptied, not
+  removed.
