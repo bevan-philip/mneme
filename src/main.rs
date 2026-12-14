@@ -88,6 +88,12 @@ fn main() -> Result<()> {
                     let deck_id = decks::add_deck(&mut col, &name)?;
                     println!("created deck {name} ({deck_id})");
                 }
+                DecksCommand::Delete { name, backup } => {
+                    let deck_id = decks::resolve_deck(&col, &name)?;
+                    backup_if(backup, &mut col, &collection_path)?;
+                    let deleted = decks::delete_deck(&mut col, deck_id)?;
+                    println!("{}", decks::describe_deletion(&deleted));
+                }
             }
         }
         Command::Notetypes { command } => {
@@ -115,6 +121,12 @@ fn main() -> Result<()> {
                     let (id, name) =
                         notetypes::add_notetype(&mut col, &name, &from, text.as_deref())?;
                     println!("created notetype {name} ({id})");
+                }
+                NotetypesCommand::Delete { name, backup } => {
+                    let notetype_id = notetypes::resolve_for_delete(&mut col, &name)?;
+                    backup_if(backup, &mut col, &collection_path)?;
+                    let deleted = notetypes::delete_notetype(&mut col, notetype_id)?;
+                    println!("{}", notetypes::describe_deletion(&deleted));
                 }
             }
         }
@@ -319,10 +331,35 @@ fn run_cards_command(
         CardsCommand::Unbury(cards) => {
             change_card_state(col, &cards, card_state::StateChange::Unbury)?
         }
+        CardsCommand::Delete { cards, backup } => {
+            let card_ids =
+                card_state::resolve_cards(col, &cards.card_ids, cards.search.as_deref())?;
+            if card_ids.is_empty() {
+                println!("no cards matched; nothing deleted");
+                return Ok(());
+            }
+            backup_if(backup, col, collection_path)?;
+            let deleted = cards::delete(col, &card_ids)?;
+            println!("{}", cards::describe_deletion(&deleted));
+        }
         CardsCommand::Flag { flag, cards } => {
             let flag = card_state::parse_flag(&flag)?;
             change_card_state(col, &cards, card_state::StateChange::Flag(flag))?;
         }
+    }
+    Ok(())
+}
+
+/// Back up the collection when `backup` is set, as the `backup` command
+/// does.
+fn backup_if(
+    backup: bool,
+    col: &mut anki::collection::Collection,
+    collection_path: &std::path::Path,
+) -> Result<()> {
+    if backup {
+        let dest = backup::backup_collection(col, collection_path)?;
+        println!("backed up to {}", dest.display());
     }
     Ok(())
 }

@@ -448,6 +448,23 @@ pub fn add_many(
 }
 
 /// Parse repeated `--field NAME=VALUE` arguments into ordered pairs.
+/// What `delete` removed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Deletion {
+    pub notes: usize,
+    pub cards: usize,
+}
+
+/// Delete the notes behind `cards`, with all of those notes' cards.
+pub fn delete(_col: &mut Collection, _cards: &[CardId]) -> Result<Deletion> {
+    bail!("not implemented")
+}
+
+/// The summary line printed after `delete`.
+pub fn describe_deletion(_deletion: &Deletion) -> String {
+    String::new()
+}
+
 pub fn parse_field_args(args: &[String]) -> Result<Vec<(String, String)>> {
     args.iter()
         .map(|arg| {

@@ -349,6 +349,29 @@ pub fn add_notetype(
     Ok((notetype.id.0, notetype.name))
 }
 
+/// What `delete_notetype` removed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotetypeDeletion {
+    pub name: String,
+    pub notes: usize,
+    pub cards: usize,
+}
+
+/// The id of the notetype named `name`, if it can be deleted.
+pub fn resolve_for_delete(_col: &mut Collection, _name: &str) -> Result<NotetypeId> {
+    bail!("not implemented")
+}
+
+/// Delete a notetype and every note using it.
+pub fn delete_notetype(_col: &mut Collection, _id: NotetypeId) -> Result<NotetypeDeletion> {
+    bail!("not implemented")
+}
+
+/// The summary line printed after `delete_notetype`.
+pub fn describe_deletion(_deletion: &NotetypeDeletion) -> String {
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use anki::collection::CollectionBuilder;

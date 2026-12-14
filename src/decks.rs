@@ -1,4 +1,5 @@
 use anki::collection::Collection;
+use anki::decks::DeckId;
 use anki_proto::decks::DeckTreeNode;
 use anyhow::Context;
 use anyhow::Result;
@@ -26,6 +27,29 @@ pub fn add_deck(col: &mut Collection, name: &str) -> Result<i64> {
         .get_or_create_normal_deck(name)
         .with_context(|| format!("failed to create deck `{name}`"))?;
     Ok(deck.id.0)
+}
+
+/// What `delete_deck` removed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeckDeletion {
+    pub name: String,
+    pub child_decks: usize,
+    pub cards: usize,
+}
+
+/// The id of the deck named `name`.
+pub fn resolve_deck(_col: &Collection, _name: &str) -> Result<DeckId> {
+    bail!("not implemented")
+}
+
+/// Delete a deck, its child decks and their cards.
+pub fn delete_deck(_col: &mut Collection, _did: DeckId) -> Result<DeckDeletion> {
+    bail!("not implemented")
+}
+
+/// The summary line printed after `delete_deck`.
+pub fn describe_deletion(_deletion: &DeckDeletion) -> String {
+    String::new()
 }
 
 /// Turn a deck tree into an indented listing, one deck per line.

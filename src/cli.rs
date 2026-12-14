@@ -71,6 +71,16 @@ pub enum DecksCommand {
         /// Deck name, e.g. "Spanish::Vocab::Week3"
         name: String,
     },
+    /// Delete a deck, its child decks, and every card in them, like Anki's
+    /// deck browser (cards in a filtered deck go back to their home deck
+    /// instead)
+    Delete {
+        /// Deck name, as printed by `decks list` with `::` between levels
+        name: String,
+        /// Back up the collection first, as the `backup` command does
+        #[arg(long)]
+        backup: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -114,6 +124,17 @@ pub enum NotetypesCommand {
         /// the `--from` notetype, same rules as `edit`)
         #[arg(long)]
         input: Option<PathBuf>,
+    },
+    /// Delete a notetype and every note (and card) using it, like Anki's
+    /// Manage Note Types → Delete. This is a schema change: the next sync
+    /// must be a one-way full sync, which `sync` won't do, so sync from Anki
+    /// desktop afterwards and choose to upload
+    Delete {
+        /// Notetype name, as printed by `notetypes list`
+        name: String,
+        /// Back up the collection first, as the `backup` command does
+        #[arg(long)]
+        backup: bool,
     },
 }
 
@@ -223,6 +244,15 @@ pub enum CardsCommand {
     Bury(CardSelection),
     /// Unbury buried cards (suspended cards stay suspended)
     Unbury(CardSelection),
+    /// Delete the notes behind these cards, with every card of those
+    /// notes, like Anki's browser does
+    Delete {
+        #[command(flatten)]
+        cards: CardSelection,
+        /// Back up the collection first, as the `backup` command does
+        #[arg(long)]
+        backup: bool,
+    },
     /// Set or clear cards' flag
     Flag {
         /// 0-7, or a flag name: none, red, orange, green, blue, pink,
@@ -233,8 +263,8 @@ pub enum CardsCommand {
     },
 }
 
-/// Which cards a state change applies to. To act on every card of a note,
-/// use `--search nid:NOTE_ID`.
+/// Which cards a command applies to. To act on every card of a note, use
+/// `--search nid:NOTE_ID`.
 #[derive(Args)]
 pub struct CardSelection {
     /// Card ids, as printed by `cards list`
