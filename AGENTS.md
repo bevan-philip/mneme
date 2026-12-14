@@ -346,3 +346,13 @@
   `i32`, so `--start`/`--step` carry desktop's dialog limits and
   `check_positions` refuses anything (shifted cards included) that would
   pass `i32::MAX` before writing.
+- `media add` (`media.rs`) is rslib's `MediaManager::add_file` on the
+  file's name and bytes, as desktop's editor does (`media.add_file`), so
+  an identical file is reused and a clashing name gets a hash appended.
+  The field text it prints is what the editor *stores*: its
+  `filenameToLink` (`ts/routes/editor/rich-text-input/data-transfer.ts`,
+  extension lists and `encodeURI`/`escapeHtml` included), then rslib's
+  `decode_iri_paths`, which `NoteEditor.svelte` runs before saving. The
+  `%20`-style encoding is only for the editor's webview: a field holding
+  it shows up as a missing file in Check Media. Re-check both when bumping
+  the pin.

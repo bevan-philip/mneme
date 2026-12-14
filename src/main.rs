@@ -144,7 +144,8 @@ fn main() -> Result<()> {
                     for path in files {
                         let (name, data) = media::read_file(&path)?;
                         let stored = media::add_file(&mut col, &name, &data)?;
-                        println!("{stored}\t{}", media::field_reference(&stored));
+                        let reference = media::field_reference(&mut col, &stored)?;
+                        println!("{stored}\t{reference}");
                     }
                 }
                 MediaCommand::Check { delete_unused } => {
