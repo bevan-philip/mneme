@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anki::collection::Collection;
 use anki::notetype::Notetype;
 use anki::notetype::NotetypeId;
+use anki::search::SortMode;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
@@ -349,6 +350,50 @@ pub fn add_notetype(
     Ok((notetype.id.0, notetype.name))
 }
 
+/// What `delete_notetype` removed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotetypeDeletion {
+    pub name: String,
+    pub notes: usize,
+    pub cards: usize,
+}
+
+/// The id of the notetype named `name`, if it can be deleted. The last
+/// notetype can't be: desktop refuses ("please add another note type
+/// first"), and rslib would quietly add a stock Basic in its place.
+pub fn resolve_for_delete(col: &mut Collection, name: &str) -> Result<NotetypeId> {
+    let id = notetype_by_name(col, name)?.id;
+    if col.get_all_notetypes()?.len() < 2 {
+        bail!("can't delete `{name}`: it's the only notetype; add another one first");
+    }
+    Ok(id)
+}
+
+/// Delete a notetype and every note (and card) using it, through the same
+/// rslib call as desktop's Manage Note Types → Delete. This marks the
+/// schema modified, so the next sync has to be a one-way full sync.
+pub fn delete_notetype(col: &mut Collection, id: NotetypeId) -> Result<NotetypeDeletion> {
+    let name = col
+        .get_notetype(id)?
+        .with_context(|| format!("no such notetype: {}", id.0))?
+        .name
+        .clone();
+    let notes = col.search_notes_unordered(id)?.len();
+    let cards = col.search_cards(id, SortMode::NoOrder)?.len();
+    col.remove_notetype(id)?;
+    Ok(NotetypeDeletion { name, notes, cards })
+}
+
+/// The summary line printed after `delete_notetype`.
+pub fn describe_deletion(deletion: &NotetypeDeletion) -> String {
+    format!(
+        "deleted notetype {} with {} note(s) ({} card(s))\n\
+         this needs a one-way full sync, which `sync` won't do: sync from Anki \
+         desktop and choose to upload, or the deletion is lost",
+        deletion.name, deletion.notes, deletion.cards
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use anki::collection::CollectionBuilder;
@@ -360,6 +405,58 @@ mod tests {
     /// order, and rslib has no semver guarantees on it. `Basic (and reversed
     /// card)` is used because it has two templates sharing one field set,
     /// which exercises both the fields and templates listings.
+    #[test]
+    fn deleting_a_notetype_deletes_its_notes_and_modifies_the_schema() {
+        // `sync_meta` needs a collection on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let mut col = CollectionBuilder::new(dir.path().join("collection.anki2"))
+            .build()
+            .unwrap();
+        col.get_or_create_normal_deck("Default").unwrap();
+        let fields = vec![
+            ("Front".to_string(), "front".to_string()),
+            ("Back".to_string(), "back".to_string()),
+        ];
+        let reversed = "Basic (and reversed card)";
+        crate::cards::add(&mut col, reversed, "Default", &fields, &[]).unwrap();
+        crate::cards::add(&mut col, "Basic", "Default", &fields, &[]).unwrap();
+        let schema = |col: &Collection| col.sync_meta().unwrap().schema;
+        let before = schema(&col);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let id = resolve_for_delete(&mut col, reversed).unwrap();
+        let deletion = delete_notetype(&mut col, id).unwrap();
+
+        assert_eq!(
+            deletion,
+            NotetypeDeletion {
+                name: reversed.to_string(),
+                notes: 1,
+                cards: 2,
+            }
+        );
+        assert!(col.get_notetype_by_name(reversed).unwrap().is_none());
+        assert_eq!(col.search_notes_unordered("").unwrap().len(), 1);
+        assert_ne!(schema(&col), before);
+    }
+
+    #[test]
+    fn refuses_to_delete_a_missing_or_the_only_notetype() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        assert!(resolve_for_delete(&mut col, "Missing").is_err());
+        let ids: Vec<NotetypeId> = col.get_all_notetypes().unwrap()[1..]
+            .iter()
+            .map(|nt| nt.id)
+            .collect();
+        for id in ids {
+            col.remove_notetype(id).unwrap();
+        }
+        let only = col.get_all_notetypes().unwrap()[0].name.clone();
+
+        let err = resolve_for_delete(&mut col, &only).unwrap_err();
+        assert!(err.to_string().contains("only notetype"));
+    }
+
     #[test]
     fn shows_fields_in_declared_order_and_all_templates() {
         let mut col = CollectionBuilder::default().build().unwrap();

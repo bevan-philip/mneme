@@ -448,6 +448,42 @@ pub fn add_many(
 }
 
 /// Parse repeated `--field NAME=VALUE` arguments into ordered pairs.
+/// What `delete` removed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Deletion {
+    pub notes: usize,
+    pub cards: usize,
+}
+
+/// Delete the notes behind `cards`, with all of those notes' cards: a card
+/// is generated from its note, so this is what Anki's browser does too
+/// (`remove_notes` on the selected cards' notes).
+pub fn delete(col: &mut Collection, cards: &[CardId]) -> Result<Deletion> {
+    let mut note_ids = Vec::new();
+    for &cid in cards {
+        let card = col
+            .storage
+            .get_card(cid)?
+            .with_context(|| format!("no such card: {cid}"))?;
+        note_ids.push(card.note_id());
+    }
+    note_ids.sort();
+    note_ids.dedup();
+    let cards = col.remove_notes(&note_ids)?.output;
+    Ok(Deletion {
+        notes: note_ids.len(),
+        cards,
+    })
+}
+
+/// The summary line printed after `delete`.
+pub fn describe_deletion(deletion: &Deletion) -> String {
+    format!(
+        "deleted {} note(s) ({} card(s))",
+        deletion.notes, deletion.cards
+    )
+}
+
 pub fn parse_field_args(args: &[String]) -> Result<Vec<(String, String)>> {
     args.iter()
         .map(|arg| {
@@ -464,6 +500,41 @@ mod tests {
     use anki::collection::CollectionBuilder;
 
     use super::*;
+
+    #[test]
+    fn deleting_one_card_deletes_its_note_and_all_its_cards() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        col.get_or_create_normal_deck("Default").unwrap();
+        let fields = |front: &str| {
+            vec![
+                ("Front".to_string(), front.to_string()),
+                ("Back".to_string(), "back".to_string()),
+            ]
+        };
+        add(
+            &mut col,
+            "Basic (and reversed card)",
+            "Default",
+            &fields("one"),
+            &[],
+        )
+        .unwrap();
+        add(&mut col, "Basic", "Default", &fields("two"), &[]).unwrap();
+        let reversed = col.search_cards("front:one", SortMode::NoOrder).unwrap();
+        assert_eq!(reversed.len(), 2);
+
+        // Both cards of the same note, to check it's only deleted once.
+        let deletion = delete(&mut col, &reversed).unwrap();
+
+        assert_eq!(deletion, Deletion { notes: 1, cards: 2 });
+        assert_eq!(
+            describe_deletion(&deletion),
+            "deleted 1 note(s) (2 card(s))"
+        );
+        assert_eq!(col.search_cards("", SortMode::NoOrder).unwrap().len(), 1);
+        assert_eq!(col.search_notes_unordered("").unwrap().len(), 1);
+        assert!(delete(&mut col, &reversed).is_err());
+    }
 
     fn basic_deck_and_notetype(col: &mut Collection) -> (String, String) {
         col.get_or_create_normal_deck("Default").unwrap();

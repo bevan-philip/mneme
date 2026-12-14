@@ -299,3 +299,17 @@
   1.103 per anki's `package.json`); recompile it when bumping the pin.
   Desktop's `macos-dark-mode` class is left out: it depends on the OS
   theme, not Anki's.
+- `cards delete` deletes notes, as Anki's browser does (`remove_notes` on
+  the selected cards' notes), so every card of a selected card's note goes,
+  even ones the selection didn't match. Selection is `card_state`'s
+  (`resolve_cards`). Delete commands back up only with `--backup`, and
+  only once there's something to delete.
+- `decks delete` is rslib's `remove_decks_and_child_decks`, as desktop's
+  deck browser uses: child decks and every card in them go (a filtered
+  deck's cards return home). The Default deck (id 1) is emptied, not
+  removed.
+- `notetypes delete` is rslib's `remove_notetype`, which deletes the
+  notetype's notes and marks the schema modified, so the next sync must be
+  a one-way full sync that `sync` refuses; the output says to sync from
+  desktop and upload. Deleting the only notetype is refused, as desktop
+  does, since rslib would silently add a stock Basic in its place.
