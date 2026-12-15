@@ -264,6 +264,49 @@ pub enum CardsCommand {
         #[arg(long)]
         backup: bool,
     },
+    /// Make cards due in DAYS from today, like the browser's Set Due Date:
+    /// new cards become review cards
+    SetDue {
+        /// Anki's syntax: `0` is today, `1` tomorrow, `3-7` a random day in
+        /// that range; a trailing `!` also sets the interval to match
+        days: String,
+        #[command(flatten)]
+        cards: CardSelection,
+    },
+    /// Turn cards back into new cards, like the browser's Reset ("Forget")
+    Forget {
+        #[command(flatten)]
+        cards: CardSelection,
+        /// Put each card back at its original position in the new queue,
+        /// where known, instead of the end
+        #[arg(long)]
+        restore_position: bool,
+        /// Also reset the cards' review and lapse counts
+        #[arg(long)]
+        reset_counts: bool,
+    },
+    /// Move new cards to a position in the new-card queue, like the
+    /// browser's Reposition. Cards that aren't new are left alone. Anki
+    /// remembers --randomize and --shift as its Reposition dialog defaults
+    Reposition {
+        #[command(flatten)]
+        cards: CardSelection,
+        /// Position to give the first card (0 to 1000000, as desktop's dialog
+        /// allows)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=1_000_000))]
+        start: u32,
+        /// How far apart consecutive cards are placed (1 to 10000, as
+        /// desktop's dialog allows)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        step: u32,
+        /// Place the cards in random order, instead of the order the card
+        /// ids are given in, or a search's cards in their current queue order
+        #[arg(long)]
+        randomize: bool,
+        /// Move the new cards already at or after --start along to make room
+        #[arg(long)]
+        shift: bool,
+    },
     /// Set or clear cards' flag
     Flag {
         /// 0-7, or a flag name: none, red, orange, green, blue, pink,

@@ -10,6 +10,7 @@ mod paths;
 mod prefs;
 mod profile;
 mod render;
+mod scheduling;
 mod store;
 mod sync;
 mod vendor;
@@ -364,6 +365,48 @@ fn run_cards_command(
             backup_if(backup, col, collection_path)?;
             let deleted = cards::delete(col, &card_ids)?;
             println!("{}", cards::describe_deletion(&deleted));
+        }
+        CardsCommand::SetDue { days, cards } => {
+            let card_ids =
+                card_state::resolve_cards(col, &cards.card_ids, cards.search.as_deref())?;
+            scheduling::set_due(col, &card_ids, &days)?;
+            println!("set the due date of {} card(s)", card_ids.len());
+        }
+        CardsCommand::Forget {
+            cards,
+            restore_position,
+            reset_counts,
+        } => {
+            let card_ids =
+                card_state::resolve_cards(col, &cards.card_ids, cards.search.as_deref())?;
+            let options = scheduling::Forget {
+                restore_position,
+                reset_counts,
+            };
+            scheduling::forget(col, &card_ids, options)?;
+            println!("reset {} card(s) to new", card_ids.len());
+        }
+        CardsCommand::Reposition {
+            cards,
+            start,
+            step,
+            randomize,
+            shift,
+        } => {
+            let card_ids = card_state::resolve_cards_sorted(
+                col,
+                &cards.card_ids,
+                cards.search.as_deref(),
+                scheduling::QUEUE_ORDER,
+            )?;
+            let options = scheduling::Reposition {
+                start,
+                step,
+                randomize,
+                shift,
+            };
+            let moved = scheduling::reposition(col, &card_ids, options)?;
+            println!("{}", scheduling::describe_reposition(moved, card_ids.len()));
         }
         CardsCommand::Flag { flag, cards } => {
             let flag = card_state::parse_flag(&flag)?;
