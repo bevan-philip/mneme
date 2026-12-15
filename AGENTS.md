@@ -204,7 +204,8 @@
   a two-way merge in one transaction that rslib rolls back on error. When
   AnkiWeb answers `FullSyncRequired`, rslib hasn't changed anything, and we
   error rather than pick a direction (`full_upload`/`full_download` can
-  each discard the other side's changes). Media isn't synced. Building
+  each discard the other side's changes). Media is synced afterwards (see
+  below). Building
   needs `protoc` (for `anki_proto`), and HTTPS needs the `anki` crate's
   `rustls` feature: rslib's reqwest is `default-features = false`, so
   without it everything compiles but every request fails at runtime.
@@ -346,3 +347,28 @@
   `i32`, so `--start`/`--step` carry desktop's dialog limits and
   `check_positions` refuses anything (shifted cards included) that would
   pass `i32::MAX` before writing.
+- `media add` (`media.rs`) is rslib's `MediaManager::add_file` on the
+  file's name and bytes, as desktop's editor does (`media.add_file`), so
+  an identical file is reused and a clashing name gets a hash appended.
+  The field text it prints is what the editor *stores*: its
+  `filenameToLink` (`ts/routes/editor/rich-text-input/data-transfer.ts`,
+  extension lists and `encodeURI`/`escapeHtml` included), then rslib's
+  `decode_iri_paths`, which `NoteEditor.svelte` runs before saving. The
+  `%20`-style encoding is only for the editor's webview: a field holding
+  it shows up as a missing file in Check Media. Re-check both when bumping
+  the pin.
+- `media check`/`restore-trash` call rslib's `MediaService` trait methods
+  (`check_media`, `trash_media_files`, `restore_trash`), the backend
+  service calls desktop's Check Media makes, so the report is desktop's
+  own text. `check_media` isn't read-only: like desktop's it can rename
+  invalidly named files (and the notes using them) and extract inlined
+  images. `--delete-unused` moves files to Anki's media trash, which
+  `restore-trash` (or desktop) can undo.
+- `sync` then syncs media with rslib's `MediaManager::sync_media`, as
+  desktop's backend does after a normal sync, unless the profile's
+  `syncMedia` pref (desktop's "Synchronize audio and images too", default
+  on) is off. Desktop passes the collection sync's `server_media_usn`, but
+  rslib keeps that field crate-private, so we pass `None` and the media
+  syncer fetches it itself, as desktop's standalone media sync does. Like
+  rslib's backend, it reuses the original auth, not a redirected endpoint.
+  `ankiweb.rs` tests it against the same in-process sync server.

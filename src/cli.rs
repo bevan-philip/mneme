@@ -48,12 +48,43 @@ pub enum Command {
         #[command(subcommand)]
         command: CardsCommand,
     },
+    /// Add files to the collection's media folder, and check it
+    Media {
+        #[command(subcommand)]
+        command: MediaCommand,
+    },
     /// Copy the collection file to a scratch backup location
     Backup,
     /// Two-way sync with AnkiWeb, using the login Anki desktop saved for
-    /// this profile. Backs up first. Doesn't sync media, and stops without
-    /// changing anything if AnkiWeb asks for a one-way full sync.
+    /// this profile. Backs up first, and stops without changing anything if
+    /// AnkiWeb asks for a one-way full sync. Then syncs media, as desktop
+    /// does, unless this profile has media syncing turned off.
     Sync,
+}
+
+#[derive(Subcommand)]
+pub enum MediaCommand {
+    /// Add files to the media folder, as Anki's editor does when you attach
+    /// one. Prints a line per file: the name it was stored under (renamed if
+    /// a different file already has that name), a tab, and the text that
+    /// uses it in a note field (`<img src=...>` or `[sound:...]`)
+    Add {
+        /// Files to add
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Check the media folder against the notes that use it, like Anki's
+    /// Tools > Check Media: reports missing and unused files. Like desktop's,
+    /// it can rename files with invalid names and update the notes using them
+    Check {
+        /// Move the unused files to Anki's media trash, like Check Media's
+        /// Delete Unused (`media restore-trash` puts them back)
+        #[arg(long)]
+        delete_unused: bool,
+    },
+    /// Put back every file in Anki's media trash, like Check Media's
+    /// Restore Deleted
+    RestoreTrash,
 }
 
 #[derive(Subcommand)]
