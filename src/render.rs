@@ -431,7 +431,16 @@ mod tests {
             ("Front".to_string(), front.to_string()),
             ("Back".to_string(), back.to_string()),
         ];
-        let (nid, _) = crate::cards::add(col, notetype, "Default", &fields, &[]).unwrap();
+        let nid = crate::cards::add(
+            col,
+            notetype,
+            "Default",
+            &fields,
+            &[],
+            crate::cards::Duplicates::Warn,
+        )
+        .unwrap()
+        .note_id;
         col.search_cards(format!("nid:{nid}").as_str(), SortMode::NoOrder)
             .unwrap()
             .into_iter()

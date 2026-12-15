@@ -127,7 +127,15 @@ mod tests {
             ("Front".to_string(), front.to_string()),
             ("Back".to_string(), "back".to_string()),
         ];
-        cards::add(col, "Basic", "Default", &fields, &[]).unwrap();
+        cards::add(
+            col,
+            "Basic",
+            "Default",
+            &fields,
+            &[],
+            cards::Duplicates::Warn,
+        )
+        .unwrap();
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
