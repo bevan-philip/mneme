@@ -296,8 +296,9 @@
   Anki's CSS variables in both themes, which every page includes as
   desktop's webviews do. That file is `ts/lib/sass/_root-vars.scss` from
   the pinned anki rev compiled verbatim (`npx sass --no-source-map
-  ts/lib/sass/_root-vars.scss out.css` in an anki checkout, `sass` below
-  1.103 per anki's `package.json`); recompile it when bumping the pin.
+  ts/lib/sass/_root-vars.scss out.css` in an anki checkout, with the
+  `sass` version anki's `yarn.lock` resolves); recompile it when bumping
+  the pin.
   Desktop's `macos-dark-mode` class is left out: it depends on the OS
   theme, not Anki's.
 - `cards delete` deletes notes, as Anki's browser does (`remove_notes` on

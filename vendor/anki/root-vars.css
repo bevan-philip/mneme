@@ -1,19 +1,19 @@
 @charset "UTF-8";
-/* Copyright: Ankitects Pty Ltd and contributors
+/* Copyright: Anki Software, LLC and contributors
  * License: GNU AGPL, version 3 or later, http://www.gnu.org/licenses/agpl.html */
-/* Copyright: Ankitects Pty Ltd and contributors
+/* Copyright: Anki Software, LLC and contributors
  * License: GNU AGPL, version 3 or later, http://www.gnu.org/licenses/agpl.html */
-/* Copyright: Ankitects Pty Ltd and contributors
+/* Copyright: Anki Software, LLC and contributors
  * License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html */
-/* Copyright: Ankitects Pty Ltd and contributors
+/* Copyright: Anki Software, LLC and contributors
  * License: GNU AGPL, version 3 or later, http://www.gnu.org/licenses/agpl.html 
  *
  * Anki Color Palette
  * custom gray, rest from Tailwind CSS v3 palette
  * ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
-/* Copyright: Ankitects Pty Ltd and contributors
+/* Copyright: Anki Software, LLC and contributors
  * License: GNU AGPL, version 3 or later, http://www.gnu.org/licenses/agpl.html */
-/* Copyright: Ankitects Pty Ltd and contributors
+/* Copyright: Anki Software, LLC and contributors
  * License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html */
 /*! colors */
 :root {
@@ -58,11 +58,11 @@
   /*! Background color of disabled button */
   --button-disabled: rgba(214, 214, 214, 0.5);
   /*! Background color of primary button */
-  --button-primary-bg: #306bec;
+  --button-primary-bg: rgb(18.7843137255%, 41.8823529412%, 92.5490196078%);
   /*! Start value of primary button gradient */
   --button-primary-gradient-start: #3b82f6;
   /*! End value of primary button gradient */
-  --button-primary-gradient-end: #306bec;
+  --button-primary-gradient-end: rgb(18.7843137255%, 41.8823529412%, 92.5490196078%);
   /*! Background color of primary button in disabled state */
   --button-primary-disabled: #93c5fd;
   /*! Background of scrollbar in idle state (Win/Lin only) */
@@ -153,23 +153,23 @@
   /*! Border color of focused input elements */
   --border-focus: #3b82f6;
   /*! Background color of buttons */
-  --button-bg: #404040;
+  --button-bg: rgb(25.1176470588%, 25.1176470588%, 25.1176470588%);
   /*! Start value of default button gradient */
-  --button-gradient-start: #4a4a4a;
+  --button-gradient-start: rgb(29.0588235294%, 29.0588235294%, 29.0588235294%);
   /*! End value of default button gradient */
-  --button-gradient-end: #404040;
+  --button-gradient-end: rgb(25.1176470588%, 25.1176470588%, 25.1176470588%);
   /*! Border color of default button in hover state */
   --button-hover-border: #141414;
   /*! Background color of disabled button */
   --button-disabled: rgba(69, 69, 69, 0.5);
   /*! Background color of primary button */
-  --button-primary-bg: #2652cf;
+  --button-primary-bg: rgb(15.0392156863%, 32.3333333333%, 81.0392156863%);
   /*! Start value of primary button gradient */
-  --button-primary-gradient-start: #2f67e1;
+  --button-primary-gradient-start: rgb(18.3921568627%, 40.2745098039%, 88.2745098039%);
   /*! End value of primary button gradient */
-  --button-primary-gradient-end: #2652cf;
+  --button-primary-gradient-end: rgb(15.0392156863%, 32.3333333333%, 81.0392156863%);
   /*! Background color of primary button in disabled state */
-  --button-primary-disabled: #4484ed;
+  --button-primary-disabled: rgb(26.8039215686%, 51.862745098%, 92.8039215686%);
   /*! Background of scrollbar in idle state (Win/Lin only) */
   --scrollbar-bg: #454545;
   /*! Background of scrollbar in hover state (Win/Lin only) */
