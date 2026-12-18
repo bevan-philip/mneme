@@ -397,8 +397,19 @@ pub fn describe_deletion(deletion: &NotetypeDeletion) -> String {
 #[cfg(test)]
 mod tests {
     use anki::collection::CollectionBuilder;
+    use anki::timestamp::TimestampMillis;
 
     use super::*;
+
+    /// Sets the collection's schema timestamp far into the past, so any later
+    /// schema change, which rslib stamps with the current time, moves it.
+    fn backdate_schema(col: &Collection) -> TimestampMillis {
+        col.storage
+            .db()
+            .execute("update col set scm = 1", [])
+            .unwrap();
+        col.sync_meta().unwrap().schema
+    }
 
     /// Pins the exact rslib field order for a stock notetype against a real
     /// in-memory collection: `cards add`/the note-file format depend on this
@@ -437,8 +448,7 @@ mod tests {
         )
         .unwrap();
         let schema = |col: &Collection| col.sync_meta().unwrap().schema;
-        let before = schema(&col);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let before = backdate_schema(&col);
 
         let id = resolve_for_delete(&mut col, reversed).unwrap();
         let deletion = delete_notetype(&mut col, id).unwrap();
@@ -637,8 +647,7 @@ mod tests {
             .build()
             .unwrap();
         let schema = |col: &Collection| col.sync_meta().unwrap().schema;
-        let before = schema(&col);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let before = backdate_schema(&col);
 
         let shown = show_notetype(&mut col, "Basic (and reversed card)", true).unwrap();
         let edited = shown
