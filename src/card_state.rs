@@ -54,6 +54,7 @@ pub fn parse_flag(value: &str) -> Result<u32> {
 
 /// Like desktop, unbury yesterday's cards before searching or burying any
 /// for today. Plain `timing_today` doesn't do this.
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/scheduler/service/mod.rs#L33-L40
 fn rollover(col: &mut Collection) -> Result<()> {
     let _ = SchedulerService::sched_timing_today(col)?;
     Ok(())
@@ -186,7 +187,7 @@ mod tests {
                 "Default",
                 &fields,
                 &[],
-                crate::cards::Duplicates::Warn,
+                Default::default(),
             )
             .unwrap();
         }

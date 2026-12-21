@@ -98,30 +98,32 @@ pub fn edit(col: &mut Collection, card_id: i64, file_text: &str) -> Result<Vec<i
     let parsed = parse_note_file(file_text)?;
     apply_note_file(&mut note, &notetype, &parsed)?;
     col.update_note(&mut note)?;
-    check_duplicate(col, &note, Duplicates::Warn)
+    check_duplicate(col, &note)
 }
 
-/// What to do with a note that duplicates an existing one (see
-/// `check_duplicate`): Anki warns, or with `--refuse-duplicates` we refuse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Duplicates {
-    Warn,
-    Refuse,
-}
-
-impl Duplicates {
-    pub fn refused_if(refuse: bool) -> Self {
-        if refuse { Self::Refuse } else { Self::Warn }
-    }
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AddOptions {
+    pub refuse_duplicates: bool,
+    pub allow_missing_cloze: bool,
 }
 
 /// Check new notes before writing. Duplicate policy is applied separately
 /// at write time, so it also sees notes added earlier in the same batch.
-pub(crate) fn validate_new_note(col: &mut Collection, note: &Note) -> Result<()> {
+pub(crate) fn validate_new_note(
+    col: &mut Collection,
+    note: &Note,
+    options: AddOptions,
+) -> Result<()> {
     match col.note_fields_check(note)? {
         NoteFieldsState::Normal | NoteFieldsState::Duplicate => Ok(()),
         NoteFieldsState::Empty => bail!("first field is empty"),
-        NoteFieldsState::MissingCloze => bail!("missing cloze deletion"),
+        // The flag answers desktop's confirmation prompt. It must not
+        // suppress other field errors.
+        // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/ts/routes/editor/NoteEditor.svelte#L550-L586
+        NoteFieldsState::MissingCloze if options.allow_missing_cloze => Ok(()),
+        NoteFieldsState::MissingCloze => {
+            bail!("missing cloze deletion (pass --allow-missing-cloze to confirm)")
+        }
         NoteFieldsState::FieldNotCloze => bail!("cloze deletion in a non-cloze field"),
         NoteFieldsState::NotetypeNotCloze => bail!("cloze deletion in a non-cloze notetype"),
     }
@@ -145,10 +147,15 @@ pub(crate) fn normal_deck_id(col: &mut Collection, name: &str) -> Result<Option<
 /// The notes `note` duplicates, if any: same notetype, same first field
 /// once HTML is stripped. That's rslib's `note_fields_check`, which Anki's
 /// Add dialog and editor use for their duplicate warning; the notes named are
-/// what its "Show Duplicates" finds. Under `Duplicates::Refuse`, having any
-/// is an error instead.
-pub fn check_duplicate(col: &mut Collection, note: &Note, policy: Duplicates) -> Result<Vec<i64>> {
-    if col.note_fields_check(note)? != NoteFieldsState::Duplicate {
+/// what its "Show Duplicates" finds.
+pub fn check_duplicate(col: &mut Collection, note: &Note) -> Result<Vec<i64>> {
+    // MissingCloze masks Duplicate, so still run the duplicate search when
+    // the user confirms a cloze-free note.
+    // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/notes/mod.rs#L606-L626
+    if !matches!(
+        col.note_fields_check(note)?,
+        NoteFieldsState::Duplicate | NoteFieldsState::MissingCloze
+    ) {
         return Ok(Vec::new());
     }
     let search = SearchNode::Duplicates {
@@ -162,9 +169,6 @@ pub fn check_duplicate(col: &mut Collection, note: &Note, policy: Duplicates) ->
         .map(|nid| nid.0)
         .collect();
     existing.sort();
-    if policy == Duplicates::Refuse {
-        bail!("{}", describe_duplicates(&existing));
-    }
     Ok(existing)
 }
 
@@ -196,7 +200,7 @@ pub fn add(
     deck_name: &str,
     fields: &[(String, String)],
     tags: &[String],
-    duplicates: Duplicates,
+    options: AddOptions,
 ) -> Result<AddedNote> {
     let notetype = col
         .get_notetype_by_name(notetype_name)?
@@ -208,8 +212,20 @@ pub fn add(
     set_fields(&mut note, &notetype, fields)?;
     note.tags = tags.to_vec();
 
-    validate_new_note(col, &note)?;
-    let duplicate_of = check_duplicate(col, &note, duplicates)?;
+    validate_new_note(col, &note, options)?;
+    add_prepared(col, note, deck_id, options)
+}
+
+pub(crate) fn add_prepared(
+    col: &mut Collection,
+    mut note: Note,
+    deck_id: DeckId,
+    options: AddOptions,
+) -> Result<AddedNote> {
+    let duplicate_of = check_duplicate(col, &note)?;
+    if options.refuse_duplicates && !duplicate_of.is_empty() {
+        bail!("{}", describe_duplicates(&duplicate_of));
+    }
     let card_count = col.add_note(&mut note, deck_id)?.output;
     Ok(AddedNote {
         note_id: note.id.0,
@@ -483,7 +499,7 @@ pub fn add_many(
     notetype_name: &str,
     deck_name: &str,
     parsed_notes: &[ParsedNoteFile],
-    duplicates: Duplicates,
+    options: AddOptions,
 ) -> Result<Vec<NoteOutcome>> {
     let notetype = col
         .get_notetype_by_name(notetype_name)?
@@ -503,21 +519,19 @@ pub fn add_many(
         }
         let mut note = Note::new(&notetype);
         set_fields(&mut note, &notetype, &parsed.fields)
-            .and_then(|()| validate_new_note(col, &note))
+            .and_then(|()| validate_new_note(col, &note, options))
             .with_context(|| format!("note {}", idx + 1))?;
         note.tags = parsed.tags.clone().unwrap_or_default();
         prepared.push(note);
     }
 
     let mut outcomes = Vec::with_capacity(prepared.len());
-    for mut note in prepared {
-        let added = check_duplicate(col, &note, duplicates)
-            .and_then(|duplicate_of| Ok((col.add_note(&mut note, deck_id)?.output, duplicate_of)));
-        match added {
-            Ok((card_count, duplicate_of)) => outcomes.push(NoteOutcome::Added {
-                note_id: note.id.0,
-                card_count,
-                duplicate_of,
+    for note in prepared {
+        match add_prepared(col, note, deck_id, options) {
+            Ok(added) => outcomes.push(NoteOutcome::Added {
+                note_id: added.note_id,
+                card_count: added.card_count,
+                duplicate_of: added.duplicate_of,
             }),
             Err(err) => outcomes.push(NoteOutcome::Failed {
                 error: err.to_string(),
@@ -597,7 +611,7 @@ mod tests {
             "Default",
             &fields("one"),
             &[],
-            Duplicates::Warn,
+            Default::default(),
         )
         .unwrap();
         add(
@@ -606,7 +620,7 @@ mod tests {
             "Default",
             &fields("two"),
             &[],
-            Duplicates::Warn,
+            Default::default(),
         )
         .unwrap();
         let reversed = col.search_cards("front:one", SortMode::NoOrder).unwrap();
@@ -639,7 +653,7 @@ mod tests {
             ("Front".to_string(), "What is 2+2?".to_string()),
             ("Back".to_string(), "<b>4</b>".to_string()),
         ];
-        let added = add(&mut col, &notetype, &deck, &fields, &[], Duplicates::Warn).unwrap();
+        let added = add(&mut col, &notetype, &deck, &fields, &[], Default::default()).unwrap();
         assert_eq!(added.card_count, 1);
 
         let card_id = col
@@ -670,7 +684,7 @@ mod tests {
             ("Front".to_string(), "Q".to_string()),
             ("Back".to_string(), "line1\nline2\n".to_string()),
         ];
-        let note_id = add(&mut col, &notetype, &deck, &fields, &[], Duplicates::Warn)
+        let note_id = add(&mut col, &notetype, &deck, &fields, &[], Default::default())
             .unwrap()
             .note_id;
 
@@ -712,7 +726,7 @@ mod tests {
             ("Front".to_string(), "Q".to_string()),
             ("Back".to_string(), back.to_string()),
         ];
-        let note_id = add(&mut col, &notetype, &deck, &fields, &[], Duplicates::Warn)
+        let note_id = add(&mut col, &notetype, &deck, &fields, &[], Default::default())
             .unwrap()
             .note_id;
 
@@ -746,7 +760,7 @@ mod tests {
             ("Front".to_string(), "Q".to_string()),
             ("Back".to_string(), "line1\r\nline2".to_string()),
         ];
-        let note_id = add(&mut col, &notetype, &deck, &fields, &[], Duplicates::Warn)
+        let note_id = add(&mut col, &notetype, &deck, &fields, &[], Default::default())
             .unwrap()
             .note_id;
 
@@ -758,7 +772,15 @@ mod tests {
     fn sanitizes_tabs_in_card_list_columns() {
         let mut col = CollectionBuilder::default().build().unwrap();
         let fields = front_back("<b>a\tb</b>\nsecond line", "back");
-        add(&mut col, "Basic", "Default", &fields, &[], Duplicates::Warn).unwrap();
+        add(
+            &mut col,
+            "Basic",
+            "Default",
+            &fields,
+            &[],
+            Default::default(),
+        )
+        .unwrap();
         let cid = col.search_cards("", SortMode::NoOrder).unwrap()[0];
         let listing = list_cards(&mut col, "").unwrap();
         assert_eq!(listing, format!("{cid}\tDefault\tBasic\ta b\n"));
@@ -769,7 +791,7 @@ mod tests {
         let mut col = CollectionBuilder::default().build().unwrap();
         let (deck, notetype) = basic_deck_and_notetype(&mut col);
         let fields = vec![("Front".to_string(), "only one field".to_string())];
-        let err = add(&mut col, &notetype, &deck, &fields, &[], Duplicates::Warn).unwrap_err();
+        let err = add(&mut col, &notetype, &deck, &fields, &[], Default::default()).unwrap_err();
         assert!(err.to_string().contains("don't match notetype"));
     }
 
@@ -837,7 +859,7 @@ mod tests {
             ("Front".to_string(), "Q".to_string()),
             ("Back".to_string(), "before\n---\nafter".to_string()),
         ];
-        add(&mut col, &notetype, &deck, &fields, &[], Duplicates::Warn).unwrap();
+        add(&mut col, &notetype, &deck, &fields, &[], Default::default()).unwrap();
 
         let card_id = col
             .search_cards("", SortMode::NoOrder)
@@ -872,7 +894,7 @@ mod tests {
             ("Basic", front_back("Q", "{{c1::a}}"), "non-cloze notetype"),
             ("Cloze", misplaced.fields, "non-cloze field"),
         ] {
-            let err = add(&mut col, notetype, &deck, &fields, &[], Duplicates::Warn).unwrap_err();
+            let err = add(&mut col, notetype, &deck, &fields, &[], Default::default()).unwrap_err();
             assert!(err.to_string().contains(reason), "{err}");
         }
         assert!(col.search_notes_unordered("").unwrap().is_empty());
@@ -885,9 +907,37 @@ mod tests {
         let text =
             "## Text\n{{c1::a}}\n\n## Back Extra\n\n---\n## Text\nno deletion\n\n## Back Extra\n";
         let parsed = parse_note_files_for_add(text).unwrap();
-        let err = add_many(&mut col, "Cloze", &deck, &parsed, Duplicates::Warn).unwrap_err();
+        let err = add_many(&mut col, "Cloze", &deck, &parsed, Default::default()).unwrap_err();
         assert!(format!("{err:#}").contains("note 2: missing cloze"));
         assert!(col.search_notes_unordered("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn confirming_missing_cloze_keeps_duplicate_and_field_checks() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        let options = AddOptions {
+            allow_missing_cloze: true,
+            refuse_duplicates: true,
+        };
+        let text = "## Text\nno deletion\n\n## Back Extra\n";
+        let parsed = parse_note_files_for_add(&format!("{text}\n---\n{text}")).unwrap();
+        let outcomes = add_many(&mut col, "Cloze", "Default", &parsed, options).unwrap();
+        assert!(matches!(outcomes[0], NoteOutcome::Added { .. }));
+        assert!(
+            matches!(&outcomes[1], NoteOutcome::Failed { error } if error.contains("duplicate of note"))
+        );
+        let misplaced = parse_note_file("## Text\nQ\n\n## Back Extra\n{{c1::a}}").unwrap();
+        let err = add(
+            &mut col,
+            "Cloze",
+            "Default",
+            &misplaced.fields,
+            &[],
+            options,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("non-cloze field"));
+        assert_eq!(col.search_notes_unordered("").unwrap().len(), 1);
     }
 
     #[test]
@@ -906,11 +956,11 @@ mod tests {
             "Study",
             &note.fields,
             &[],
-            Duplicates::Warn,
+            Default::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("filtered deck"));
-        let err = add_many(&mut col, "Basic", "Study", &[note], Duplicates::Warn).unwrap_err();
+        let err = add_many(&mut col, "Basic", "Study", &[note], Default::default()).unwrap_err();
         assert!(err.to_string().contains("filtered deck"));
         assert!(col.search_notes_unordered("").unwrap().is_empty());
     }
@@ -929,13 +979,13 @@ mod tests {
                 policy,
             )
         };
-        let first = add_front(&mut col, &notetype, "<b>hola</b>", Duplicates::Warn)
+        let first = add_front(&mut col, &notetype, "<b>hola</b>", Default::default())
             .unwrap()
             .note_id;
 
         // Markup is ignored, as Anki's Add dialog ignores it, and a
         // duplicate is still added unless refused.
-        let second = add_front(&mut col, &notetype, "hola", Duplicates::Warn).unwrap();
+        let second = add_front(&mut col, &notetype, "hola", Default::default()).unwrap();
         assert_eq!(second.duplicate_of, vec![first]);
 
         // Another notetype's notes aren't duplicates.
@@ -943,12 +993,21 @@ mod tests {
             &mut col,
             "Basic (and reversed card)",
             "hola",
-            Duplicates::Warn,
+            Default::default(),
         )
         .unwrap();
         assert!(reversed.duplicate_of.is_empty());
 
-        let err = add_front(&mut col, &notetype, "hola", Duplicates::Refuse).unwrap_err();
+        let err = add_front(
+            &mut col,
+            &notetype,
+            "hola",
+            AddOptions {
+                refuse_duplicates: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             format!(
@@ -966,7 +1025,7 @@ mod tests {
 
         let mut col = CollectionBuilder::default().build().unwrap();
         let (deck, notetype) = basic_deck_and_notetype(&mut col);
-        let outcomes = add_many(&mut col, &notetype, &deck, &parsed, Duplicates::Warn).unwrap();
+        let outcomes = add_many(&mut col, &notetype, &deck, &parsed, Default::default()).unwrap();
         let NoteOutcome::Added { note_id: first, .. } = outcomes[0] else {
             panic!("{outcomes:?}");
         };
@@ -980,7 +1039,17 @@ mod tests {
         // Refused, the duplicate fails and the rest of the batch is added.
         let mut col = CollectionBuilder::default().build().unwrap();
         let (deck, notetype) = basic_deck_and_notetype(&mut col);
-        let outcomes = add_many(&mut col, &notetype, &deck, &parsed, Duplicates::Refuse).unwrap();
+        let outcomes = add_many(
+            &mut col,
+            &notetype,
+            &deck,
+            &parsed,
+            AddOptions {
+                refuse_duplicates: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(
             matches!(&outcomes[1], NoteOutcome::Failed { error } if error.starts_with("duplicate of note "))
         );
@@ -999,7 +1068,7 @@ mod tests {
                 &deck,
                 &front_back(front, "back"),
                 &[],
-                Duplicates::Warn,
+                Default::default(),
             )
             .unwrap()
             .note_id
@@ -1025,7 +1094,7 @@ mod tests {
 
         let text = "## Front\nhola\n\n## Back\nhello\n\n---\n# notetype: NoSuchNotetype\n\n## Front\nadios\n\n## Back\nbye\n";
         let parsed = parse_note_files_for_add(text).unwrap();
-        let err = add_many(&mut col, &notetype, &deck, &parsed, Duplicates::Warn).unwrap_err();
+        let err = add_many(&mut col, &notetype, &deck, &parsed, Default::default()).unwrap_err();
         assert!(err.to_string().contains("note 2"));
 
         let remaining = col.search_cards("", SortMode::NoOrder).unwrap();
@@ -1039,7 +1108,7 @@ mod tests {
 
         let text = "## Front\nhola\n\n## Back\nhello\n\n---\n## Front\nadios\n\n## Back\nbye\n";
         let parsed = parse_note_files_for_add(text).unwrap();
-        let outcomes = add_many(&mut col, &notetype, &deck, &parsed, Duplicates::Warn).unwrap();
+        let outcomes = add_many(&mut col, &notetype, &deck, &parsed, Default::default()).unwrap();
 
         assert_eq!(outcomes.len(), 2);
         for outcome in &outcomes {

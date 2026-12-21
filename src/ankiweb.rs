@@ -20,9 +20,11 @@ pub fn normal_sync(col: &mut Collection, auth: SyncAuth) -> Result<SyncOutput> {
 
 /// Sync the media folder with AnkiWeb, as desktop does after a collection
 /// sync: rslib's `sync_media`, which uploads and downloads changed files.
-/// Desktop passes the server's media usn from the collection sync when it
-/// has one, but rslib keeps that private; without it the media syncer
-/// asks the server, as desktop's standalone media sync does.
+/// Desktop's backend forwards the collection sync's private media USN.
+/// Like standalone desktop media sync, pass None to ask the server instead.
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/backend/sync.rs#L384-L390
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/backend/sync.rs#L99-L103
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/sync/media/syncer.rs#L64-L70
 pub fn sync_media(col: &mut Collection, auth: SyncAuth) -> Result<()> {
     let (runtime, client) = runtime_and_client()?;
     let sync = col
@@ -189,15 +191,7 @@ mod tests {
             ("Front".to_string(), front.to_string()),
             ("Back".to_string(), "back".to_string()),
         ];
-        cards::add(
-            col,
-            "Basic",
-            "Default",
-            &fields,
-            &[],
-            cards::Duplicates::Warn,
-        )
-        .unwrap();
+        cards::add(col, "Basic", "Default", &fields, &[], Default::default()).unwrap();
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {

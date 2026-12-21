@@ -64,6 +64,7 @@ pub fn sync_auth(prefs: &SyncPrefs) -> Result<SyncAuth> {
             "this profile isn't logged in to AnkiWeb; log in once from Anki desktop's Sync button"
         );
     };
+    // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/qt/aqt/profiles.py#L696-L697
     let endpoint = prefs
         .current_sync_url
         .as_ref()

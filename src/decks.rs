@@ -131,15 +131,7 @@ mod tests {
             ("Front".to_string(), deck.to_string()),
             ("Back".to_string(), "back".to_string()),
         ];
-        crate::cards::add(
-            col,
-            "Basic",
-            deck,
-            &fields,
-            &[],
-            crate::cards::Duplicates::Warn,
-        )
-        .unwrap();
+        crate::cards::add(col, "Basic", deck, &fields, &[], Default::default()).unwrap();
     }
 
     fn card_count(col: &mut Collection) -> usize {

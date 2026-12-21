@@ -248,12 +248,16 @@ fn run_cards_command(
             fields,
             input,
             refuse_duplicates,
+            allow_missing_cloze,
         } => {
-            let duplicates = cards::Duplicates::refused_if(refuse_duplicates);
+            let options = cards::AddOptions {
+                refuse_duplicates,
+                allow_missing_cloze,
+            };
             if let Some(path) = input {
                 let text = read_text(&path)?;
                 let parsed_notes = cards::parse_note_files_for_add(&text)?;
-                let outcomes = cards::add_many(col, &notetype, &deck, &parsed_notes, duplicates)?;
+                let outcomes = cards::add_many(col, &notetype, &deck, &parsed_notes, options)?;
 
                 let mut failed = 0;
                 for (idx, outcome) in outcomes.iter().enumerate() {
@@ -280,7 +284,7 @@ fn run_cards_command(
                 }
             } else if !fields.is_empty() {
                 let fields = cards::parse_field_args(&fields)?;
-                let added = cards::add(col, &notetype, &deck, &fields, &[], duplicates)?;
+                let added = cards::add(col, &notetype, &deck, &fields, &[], options)?;
                 println!(
                     "added note {} ({} card(s))",
                     added.note_id, added.card_count
@@ -295,9 +299,13 @@ fn run_cards_command(
             create_deck,
             no_write_ids,
             refuse_duplicates,
+            allow_missing_cloze,
         } => {
-            let duplicates = cards::Duplicates::refused_if(refuse_duplicates);
-            let outcomes = sync_file::run(col, &input, create_deck, !no_write_ids, duplicates)?;
+            let options = cards::AddOptions {
+                refuse_duplicates,
+                allow_missing_cloze,
+            };
+            let outcomes = sync_file::run(col, &input, create_deck, !no_write_ids, options)?;
 
             let (mut added, mut updated, mut unchanged, mut failed) = (0, 0, 0, 0);
             for (idx, outcome) in outcomes.iter().enumerate() {

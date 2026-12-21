@@ -1759,6 +1759,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "url",
+ "winapi-util",
 ]
 
 [[package]]

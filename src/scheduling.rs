@@ -27,8 +27,8 @@ pub fn set_due(col: &mut Collection, cards: &[CardId], days: &str) -> Result<()>
     Ok(())
 }
 
-/// Check Database resets review days past this to today
-/// (rslib/src/storage/card/fix_due_other.sql), well before the i32 overflow limit.
+/// Check Database resets review days past this to today, well before i32 overflow.
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/storage/card/fix_due_other.sql#L1-L7
 const MAX_DUE_DAY: u32 = 100_000;
 
 fn check_due_range(days: &str, today: u32) -> Result<()> {
@@ -183,7 +183,7 @@ mod tests {
                 "Default",
                 &fields,
                 &[],
-                crate::cards::Duplicates::Warn,
+                Default::default(),
             )
             .unwrap();
         }

@@ -197,7 +197,7 @@ pub enum CardsCommand {
         input: PathBuf,
     },
     /// Add a new note (and its generated cards). New notes need a nonempty
-    /// first field and cloze notes need a deletion
+    /// first field. Cloze notes need a deletion unless explicitly confirmed
     Add {
         /// Notetype to use, e.g. "Basic"
         #[arg(long)]
@@ -224,6 +224,9 @@ pub enum CardsCommand {
         /// dialog does
         #[arg(long)]
         refuse_duplicates: bool,
+        /// Confirm adding new cloze notes without a deletion, as in Anki's Add dialog
+        #[arg(long)]
+        allow_missing_cloze: bool,
     },
     /// Add or update notes from a note file, making the file the source of
     /// truth. Each note block may carry `# notetype:`, `# deck:` and
@@ -248,6 +251,9 @@ pub enum CardsCommand {
         /// add --refuse-duplicates` does (edited notes are only warned about)
         #[arg(long)]
         refuse_duplicates: bool,
+        /// Confirm adding new cloze notes without a deletion, as in Anki's Add dialog
+        #[arg(long)]
+        allow_missing_cloze: bool,
     },
     /// Render cards to HTML the way Anki's card previewer shows them: one
     /// `<name>-front.html` and one `<name>-back.html` per card, each a

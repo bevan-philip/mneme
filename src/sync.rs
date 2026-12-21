@@ -13,7 +13,8 @@ use anyhow::Result;
 use anyhow::bail;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::cards::Duplicates;
+use crate::cards::AddOptions;
+use crate::cards::add_prepared;
 use crate::cards::check_duplicate;
 use crate::cards::normal_deck_id;
 use crate::cards::note_block_spans;
@@ -109,14 +110,14 @@ enum Prepared {
 /// exists (unless `create_decks`) — so a typo fails the whole file, the same
 /// guarantee `cards add --input` gives. Past that, each note is written and
 /// reported independently. A note that duplicates another (see
-/// `check_duplicate`) is reported with it, and under `Duplicates::Refuse` a
+/// `check_duplicate`) is reported with it, and under `--refuse-duplicates` a
 /// new one fails instead; an edited one is only ever warned about, as in
 /// Anki's editor.
 pub fn sync(
     col: &mut Collection,
     notes: &[SyncNote],
     create_decks: bool,
-    duplicates: Duplicates,
+    options: AddOptions,
 ) -> Result<Vec<SyncOutcome>> {
     let mut notetypes: HashMap<&str, Arc<Notetype>> = HashMap::new();
     let mut deck_ids = HashMap::new();
@@ -196,7 +197,7 @@ pub fn sync(
                 set_fields(&mut note, &notetype, &sync_note.fields)
                     .with_context(|| format!("note {n}"))?;
                 note.tags = sync_note.tags.clone();
-                validate_new_note(col, &note).with_context(|| format!("note {n}"))?;
+                validate_new_note(col, &note, options).with_context(|| format!("note {n}"))?;
                 prepared.push(Prepared::New(note));
             }
         }
@@ -210,18 +211,16 @@ pub fn sync(
     for (item, source) in prepared.into_iter().zip(notes) {
         let deck_id = deck_ids[source.deck.as_str()];
         let outcome = match item {
-            Prepared::New(mut note) => (|| -> Result<SyncOutcome> {
-                let duplicate_of = check_duplicate(col, &note, duplicates)?;
-                let card_count = col.add_note(&mut note, deck_id)?.output;
-                Ok(SyncOutcome::Added {
-                    note_id: note.id.0,
-                    card_count,
-                    duplicate_of,
+            Prepared::New(note) => {
+                add_prepared(col, note, deck_id, options).map(|added| SyncOutcome::Added {
+                    note_id: added.note_id,
+                    card_count: added.card_count,
+                    duplicate_of: added.duplicate_of,
                 })
-            })(),
+            }
             Prepared::Existing { mut note, changed } => (|| -> Result<SyncOutcome> {
                 let duplicate_of = if changed {
-                    let duplicates = check_duplicate(col, &note, Duplicates::Warn)?;
+                    let duplicates = check_duplicate(col, &note)?;
                     col.update_note(&mut note)?;
                     duplicates
                 } else {
@@ -327,7 +326,7 @@ mod tests {
 
     fn sync_text(col: &mut Collection, text: &str, create: bool) -> (Vec<SyncOutcome>, String) {
         let notes = parse_sync_file(text).unwrap();
-        let outcomes = sync(col, &notes, create, Duplicates::Warn).unwrap();
+        let outcomes = sync(col, &notes, create, Default::default()).unwrap();
         let written = write_note_ids(text, &notes, &outcomes);
         (outcomes, written)
     }
@@ -427,7 +426,7 @@ mod tests {
         let (_, written) = sync_text(&mut col, TWO_NOTES, false);
         let mut notes = parse_sync_file(&written.replace("hello", "changed")).unwrap();
         notes[1].note_id = notes[0].note_id;
-        let err = sync(&mut col, &notes, false, Duplicates::Warn).unwrap_err();
+        let err = sync(&mut col, &notes, false, Default::default()).unwrap_err();
         assert!(err.to_string().contains("notes 1 and 2"));
         assert!(col.search_notes_unordered("changed").unwrap().is_empty());
     }
@@ -446,7 +445,7 @@ mod tests {
         notes[0].deck = "New".into();
         for name in ["Filtered", "Filtered::Child"] {
             notes[1].deck = name.into();
-            let err = sync(&mut col, &notes, true, Duplicates::Warn).unwrap_err();
+            let err = sync(&mut col, &notes, true, Default::default()).unwrap_err();
             assert!(err.to_string().contains("filtered"));
             assert!(col.get_deck_id("New").unwrap().is_none());
             assert!(col.search_notes_unordered("changed").unwrap().is_empty());
@@ -457,10 +456,27 @@ mod tests {
     fn empty_first_field_aborts_before_deck_creation() {
         let mut col = CollectionBuilder::default().build().unwrap();
         let notes = parse_sync_file(&TWO_NOTES.replace("adios", "")).unwrap();
-        let err = sync(&mut col, &notes, true, Duplicates::Warn).unwrap_err();
+        let err = sync(&mut col, &notes, true, Default::default()).unwrap_err();
         assert!(err.to_string().contains("note 2"));
         assert!(col.get_deck_id("Spanish").unwrap().is_none());
         assert!(col.search_notes_unordered("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_requires_confirmation_for_new_notes_missing_a_cloze() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        let notes =
+            parse_sync_file("# notetype: Cloze\n# deck: Default\n## Text\nQ\n\n## Back Extra\nA")
+                .unwrap();
+        let err = sync(&mut col, &notes, false, Default::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("--allow-missing-cloze"));
+        assert!(col.search_notes_unordered("").unwrap().is_empty());
+        let options = AddOptions {
+            allow_missing_cloze: true,
+            ..Default::default()
+        };
+        let outcomes = sync(&mut col, &notes, false, options).unwrap();
+        assert!(matches!(outcomes[0], SyncOutcome::Added { .. }));
     }
 
     #[test]
@@ -500,11 +516,11 @@ mod tests {
     fn a_missing_deck_is_an_error_unless_creation_is_requested() {
         let mut col = CollectionBuilder::default().build().unwrap();
         let notes = parse_sync_file(TWO_NOTES).unwrap();
-        let err = sync(&mut col, &notes, false, Duplicates::Warn).unwrap_err();
+        let err = sync(&mut col, &notes, false, Default::default()).unwrap_err();
         assert!(err.to_string().contains("--create-deck"));
         assert!(col.get_deck_id("Spanish").unwrap().is_none());
 
-        let outcomes = sync(&mut col, &notes, true, Duplicates::Warn).unwrap();
+        let outcomes = sync(&mut col, &notes, true, Default::default()).unwrap();
         assert_eq!(outcomes.len(), 2);
         assert!(col.get_deck_id("Spanish").unwrap().is_some());
     }
@@ -514,7 +530,7 @@ mod tests {
         let mut col = col_with_deck("Spanish");
         let text = TWO_NOTES.replace("---\n", "---\n# nid: 12345\n");
         let notes = parse_sync_file(&text).unwrap();
-        let err = sync(&mut col, &notes, false, Duplicates::Warn).unwrap_err();
+        let err = sync(&mut col, &notes, false, Default::default()).unwrap_err();
         assert!(err.to_string().contains("note 2: no such note: 12345"));
         assert!(col.search_cards("", SortMode::NoOrder).unwrap().is_empty());
     }
@@ -529,7 +545,7 @@ mod tests {
             1,
         );
         let notes = parse_sync_file(&retyped).unwrap();
-        let err = sync(&mut col, &notes, false, Duplicates::Warn).unwrap_err();
+        let err = sync(&mut col, &notes, false, Default::default()).unwrap_err();
         assert!(
             err.to_string()
                 .contains("changing a note's notetype isn't supported")
@@ -547,12 +563,21 @@ mod tests {
         // The same file again, without the ids written back: both blocks
         // are new, and both duplicate the notes the first sync added.
         let notes = parse_sync_file(TWO_NOTES).unwrap();
-        let outcomes = sync(&mut col, &notes, false, Duplicates::Refuse).unwrap();
+        let outcomes = sync(
+            &mut col,
+            &notes,
+            false,
+            AddOptions {
+                refuse_duplicates: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(outcomes.iter().all(|o| matches!(
             o,
             SyncOutcome::Failed { error } if error.starts_with("duplicate of note ")
         )));
-        let outcomes = sync(&mut col, &notes, false, Duplicates::Warn).unwrap();
+        let outcomes = sync(&mut col, &notes, false, Default::default()).unwrap();
         assert!(outcomes.iter().all(|o| matches!(
             o,
             SyncOutcome::Added { duplicate_of, .. } if duplicate_of.len() == 1
@@ -562,7 +587,16 @@ mod tests {
         // An edit is only ever flagged, even when duplicates are refused.
         let edited = written.replace("adios", "hola");
         let notes = parse_sync_file(&edited).unwrap();
-        let outcomes = sync(&mut col, &notes, false, Duplicates::Refuse).unwrap();
+        let outcomes = sync(
+            &mut col,
+            &notes,
+            false,
+            AddOptions {
+                refuse_duplicates: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(matches!(&outcomes[0], SyncOutcome::Unchanged { .. }));
         let SyncOutcome::Updated { duplicate_of, .. } = &outcomes[1] else {
             panic!("{outcomes:?}");

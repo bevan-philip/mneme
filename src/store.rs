@@ -21,9 +21,14 @@ pub enum OpenError {
 /// bookkeeping, so we always go through this rather than touching sqlite
 /// directly.
 pub fn open_collection(collection_path: &Path) -> Result<Collection, OpenError> {
-    // rslib's with_desktop_media_paths() uses .mdb, not the .media.db2
-    // desktop passes in pylib/anki/media.py. A separate sync history can
-    // replay stale server files over pending local changes.
+    // Desktop's media_paths_from_col_path() returns .media.db2. Collection.reopen()
+    // passes it to the backend, which calls set_media_paths() directly.
+    // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/pylib/anki/media.py#L23-L26
+    // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/pylib/anki/collection.py#L292-L304
+    // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/backend/collection.rs#L17-L25
+    // with_desktop_media_paths() uses .mdb instead. A separate sync history
+    // can replay stale server files over pending local changes.
+    // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/collection/mod.rs#L92-L101
     let media_folder = paths::media_folder(collection_path);
     std::fs::create_dir_all(&media_folder).map_err(|err| OpenError::Other(err.into()))?;
     CollectionBuilder::new(collection_path)

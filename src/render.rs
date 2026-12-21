@@ -237,6 +237,7 @@ fn render_one(
     let hide_play_buttons = col.get_config_bool(BoolKey::HideAudioPlayButtons);
 
     let mut warnings = vec![];
+    // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/image_occlusion/notetype.rs#L100-L108
     if template
         .config
         .q_format
@@ -451,16 +452,9 @@ mod tests {
             ("Front".to_string(), front.to_string()),
             ("Back".to_string(), back.to_string()),
         ];
-        let nid = crate::cards::add(
-            col,
-            notetype,
-            "Default",
-            &fields,
-            &[],
-            crate::cards::Duplicates::Warn,
-        )
-        .unwrap()
-        .note_id;
+        let nid = crate::cards::add(col, notetype, "Default", &fields, &[], Default::default())
+            .unwrap()
+            .note_id;
         col.search_cards(format!("nid:{nid}").as_str(), SortMode::NoOrder)
             .unwrap()
             .into_iter()

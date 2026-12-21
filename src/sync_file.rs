@@ -8,7 +8,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use tempfile::NamedTempFile;
 
-use crate::cards::Duplicates;
+use crate::cards::AddOptions;
 use crate::sync;
 use crate::sync::SyncOutcome;
 
@@ -19,7 +19,7 @@ pub fn run(
     input: &Path,
     create_decks: bool,
     write_ids: bool,
-    duplicates: Duplicates,
+    options: AddOptions,
 ) -> Result<Vec<SyncOutcome>> {
     let bytes = fs::read(input).with_context(|| format!("failed to read {}", input.display()))?;
     let text = crate::decode_preserving_lines(&bytes)
@@ -35,7 +35,7 @@ pub fn run(
     }
     let notes = sync::parse_sync_file(&text)?;
     if !write_ids || notes.iter().all(|note| note.note_id.is_some()) {
-        return sync::sync(col, &notes, create_decks, duplicates);
+        return sync::sync(col, &notes, create_decks, options);
     }
 
     // Follow a symlink instead of replacing it. Use the same directory so
@@ -48,7 +48,7 @@ pub fn run(
         )
     })?;
 
-    let outcomes = sync::sync(col, &notes, create_decks, duplicates)?;
+    let outcomes = sync::sync(col, &notes, create_decks, options)?;
     if outcomes
         .iter()
         .any(|outcome| matches!(outcome, SyncOutcome::Added { .. }))
@@ -71,12 +71,25 @@ pub fn run(
     Ok(outcomes)
 }
 
-fn prepare(path: &Path) -> Result<NamedTempFile> {
-    let metadata = path.metadata()?;
+// Atomic replacement updates one directory entry, leaving any hard-linked
+// aliases without IDs. Refuse before adding notes and recheck before commit.
+fn check_write_back(path: &Path) -> Result<fs::Permissions> {
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "not a regular file");
     let permissions = metadata.permissions();
     ensure!(!permissions.readonly(), "file is read-only");
-    fs::OpenOptions::new().write(true).open(path)?;
+    #[cfg(unix)]
+    let links = std::os::unix::fs::MetadataExt::nlink(&metadata);
+    #[cfg(windows)]
+    let links = winapi_util::file::information(&file)?.number_of_links();
+    #[cfg(any(unix, windows))]
+    ensure!(links == 1, "cannot replace a hard-linked note file");
+    Ok(permissions)
+}
+
+fn prepare(path: &Path) -> Result<NamedTempFile> {
+    let permissions = check_write_back(path)?;
     let temp = NamedTempFile::new_in(path.parent().context("missing parent directory")?)?;
     temp.as_file().set_permissions(permissions)?;
     Ok(temp)
@@ -85,6 +98,7 @@ fn prepare(path: &Path) -> Result<NamedTempFile> {
 fn replace(mut temp: NamedTempFile, path: &Path, original: &[u8], text: &str) -> Result<()> {
     temp.write_all(&encode_like(original, text))?;
     temp.as_file().sync_all()?;
+    check_write_back(path)?;
     ensure!(fs::read(path)? == original, "file changed during sync");
     temp.persist(path)?;
     Ok(())
@@ -121,7 +135,7 @@ mod tests {
         for bom in [&b""[..], b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"] {
             let mut col = CollectionBuilder::default().build().unwrap();
             fs::write(&path, encode_like(bom, TEXT)).unwrap();
-            let outcomes = run(&mut col, &path, false, true, Duplicates::Warn).unwrap();
+            let outcomes = run(&mut col, &path, false, true, Default::default()).unwrap();
             let [
                 SyncOutcome::Added { note_id: first, .. },
                 SyncOutcome::Added {
@@ -134,7 +148,7 @@ mod tests {
             let written = format!("# nid: {first}\r\n{TEXT}")
                 .replace("---\r\n", &format!("---\r\n# nid: {second}\r\n"));
             assert_eq!(fs::read(&path).unwrap(), encode_like(bom, &written));
-            let outcomes = run(&mut col, &path, false, true, Duplicates::Warn).unwrap();
+            let outcomes = run(&mut col, &path, false, true, Default::default()).unwrap();
             assert!(
                 outcomes
                     .iter()
@@ -152,10 +166,27 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions).unwrap();
         let mut col = CollectionBuilder::default().build().unwrap();
-        let err = run(&mut col, &path, false, true, Duplicates::Warn).unwrap_err();
+        let err = run(&mut col, &path, false, true, Default::default()).unwrap_err();
         assert!(err.to_string().contains("--no-write-ids"));
         assert!(col.search_notes_unordered("").unwrap().is_empty());
-        run(&mut col, &path, false, false, Duplicates::Warn).unwrap();
+        run(&mut col, &path, false, false, Default::default()).unwrap();
+        assert_eq!(col.search_notes_unordered("").unwrap().len(), 2);
+        assert_eq!(fs::read_to_string(path).unwrap(), TEXT);
+    }
+
+    #[test]
+    fn hard_links_fail_before_import_only_when_ids_need_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let alias = dir.path().join("alias.txt");
+        fs::write(&path, TEXT).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        let mut col = CollectionBuilder::default().build().unwrap();
+        let err = run(&mut col, &path, false, true, Default::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("hard-linked"));
+        assert!(col.search_notes_unordered("").unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&alias).unwrap(), TEXT);
+        run(&mut col, &path, false, false, Default::default()).unwrap();
         assert_eq!(col.search_notes_unordered("").unwrap().len(), 2);
         assert_eq!(fs::read_to_string(path).unwrap(), TEXT);
     }
@@ -168,7 +199,7 @@ mod tests {
         bytes.extend(0xd800u16.to_le_bytes()); // unpaired surrogate
         fs::write(&path, &bytes).unwrap();
         let mut col = CollectionBuilder::default().build().unwrap();
-        assert!(run(&mut col, &path, false, true, Duplicates::Warn).is_err());
+        assert!(run(&mut col, &path, false, true, Default::default()).is_err());
         assert!(col.search_notes_unordered("").unwrap().is_empty());
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
