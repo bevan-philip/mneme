@@ -1,4 +1,8 @@
+use std::io::Read;
+use std::io::Seek;
+use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 
 use anki::collection::Collection;
 use anki::services::CardRenderingService as _;
@@ -21,7 +25,7 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 
 /// Read a file to add to the media folder: its name, which is all desktop
 /// keeps of the path, and its bytes.
-pub fn read_file(path: &Path) -> Result<(String, Vec<u8>)> {
+fn read_file(path: &Path) -> Result<(String, Vec<u8>)> {
     let name = path
         .file_name()
         .with_context(|| format!("{} has no file name", path.display()))?
@@ -30,6 +34,36 @@ pub fn read_file(path: &Path) -> Result<(String, Vec<u8>)> {
         .to_string();
     let data = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     Ok((name, data))
+}
+
+/// Validate and snapshot a batch before writing any of it. Stage bytes on
+/// disk so memory scales with the largest individual attachment.
+pub fn add_files(col: &mut Collection, paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    let mut add = |name: &str, data: &[u8]| -> Result<_> {
+        let stored = add_file(col, name, data)?;
+        let reference = field_reference(col, &stored)?;
+        Ok((stored, reference))
+    };
+    if let [path] = paths {
+        let (name, data) = read_file(path)?;
+        return Ok(vec![add(&name, &data)?]);
+    }
+
+    let mut staged = tempfile::tempfile()?;
+    let mut entries = Vec::with_capacity(paths.len());
+    for path in paths {
+        let (name, data) = read_file(path)?;
+        staged.write_all(&data)?;
+        entries.push((name, data.len()));
+    }
+    staged.rewind()?;
+    let mut added = Vec::with_capacity(entries.len());
+    for (name, len) in entries {
+        let mut data = vec![0; len];
+        staged.read_exact(&mut data)?;
+        added.push(add(&name, &data)?);
+    }
+    Ok(added)
 }
 
 /// Add `data` to the media folder as `name`, returning the name it was
@@ -217,6 +251,24 @@ mod tests {
         restore_trash(&mut col).unwrap();
         assert_eq!(std::fs::read(media.join("unused.png")).unwrap(), b"unused");
         assert!(media.join("used.png").exists());
+    }
+
+    #[test]
+    fn missing_input_leaves_the_entire_media_batch_unwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut col = crate::store::open_collection(&dir.path().join("collection.anki2")).unwrap();
+        let paths = [dir.path().join("cat.png"), dir.path().join("dog.png")];
+        std::fs::write(&paths[0], b"cat").unwrap();
+        assert!(add_files(&mut col, &paths).is_err());
+        let media = dir.path().join("collection.media");
+        assert!(!media.join("cat.png").exists());
+
+        std::fs::write(&paths[1], b"puppy").unwrap();
+        let added = add_files(&mut col, &paths).unwrap();
+        assert_eq!(added[0].0, "cat.png");
+        assert_eq!(added[1].0, "dog.png");
+        assert_eq!(std::fs::read(media.join("cat.png")).unwrap(), b"cat");
+        assert_eq!(std::fs::read(media.join("dog.png")).unwrap(), b"puppy");
     }
 
     #[test]

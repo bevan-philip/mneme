@@ -20,6 +20,7 @@ use anyhow::bail;
 use regex::Regex;
 
 use crate::cards::ParsedNoteFile;
+use crate::cards::normal_deck_id;
 use crate::cards::note_block_spans;
 use crate::cards::parse_note_file;
 use crate::cards::set_fields;
@@ -141,19 +142,30 @@ pub fn render_notes(
         if let Some(tags) = &parsed.tags {
             note.tags = tags.clone();
         }
-        // Desktop previews a card that doesn't exist yet in the default deck.
-        let deck_id = match &parsed.deck {
-            Some(deck) => col.get_deck_id(deck)?,
+        let destination = match &parsed.deck {
+            Some(deck) => Some(
+                normal_deck_id(col, deck)?
+                    .with_context(|| format!("note {n}: no such deck: {deck}"))?,
+            ),
             None => None,
-        }
-        .unwrap_or(DeckId(1));
+        };
 
         for ord in card_ords(&note, notetype) {
-            let card = existing_cards
+            let existing = existing_cards
                 .iter()
-                .find(|card| card.template_idx() == ord)
-                .cloned()
-                .unwrap_or_else(|| Card::new(note.id, ord, deck_id, 0));
+                .find(|card| card.template_idx() == ord);
+            let card = match (existing, destination) {
+                (Some(card), Some(deck)) => {
+                    // Render a move without saving it. Keep CardID and CardFlag;
+                    // {{Deck}} uses original_deck_id for cards in filtered decks.
+                    let mut preview = anki_proto::cards::Card::from(card.clone());
+                    preview.deck_id = deck.0;
+                    preview.original_deck_id = 0;
+                    Card::try_from(preview)?
+                }
+                (Some(card), None) => card.clone(),
+                (None, deck) => Card::new(note.id, ord, deck.unwrap_or(DeckId(1)), 0),
+            };
             let name = format!("note{n}-card{}", ord + 1);
             rendered.push(render_one(col, name, &note, &card, notetype, options)?);
         }
@@ -218,15 +230,23 @@ fn render_one(
     notetype: &Notetype,
     options: &PageOptions,
 ) -> Result<RenderedCard> {
-    let template = match notetype.config.kind() {
-        NotetypeKind::Normal => notetype.templates.get(card.template_idx() as usize),
-        NotetypeKind::Cloze => notetype.templates.first(),
-    }
-    .with_context(|| format!("card {name}: its notetype has no matching template"))?;
+    let template = notetype
+        .get_template(card.template_idx())
+        .with_context(|| format!("card {name}: its notetype has no matching template"))?;
     let output = col.render_card(note, card, notetype, template, false, false)?;
     let hide_play_buttons = col.get_config_bool(BoolKey::HideAudioPlayButtons);
 
     let mut warnings = vec![];
+    if template
+        .config
+        .q_format
+        .contains("anki.imageOcclusion.setup(")
+    {
+        warnings.push(
+            "image occlusion needs Anki's reviewer; this preview does not mask the image"
+                .to_string(),
+        );
+    }
     if output.is_empty {
         warnings.push(
             "the front is empty, so Anki shows an empty-card message instead \
@@ -547,6 +567,22 @@ mod tests {
         assert!(qa(&rendered[0].front).ends_with(&format!("</style>new {}", cards[0])));
         let note = col.storage.get_note(nid).unwrap().unwrap();
         assert_eq!(note.fields()[0], "old");
+    }
+
+    #[test]
+    fn previews_a_deck_move_without_saving_it_or_losing_the_card_id() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        let cid = add_basic(&mut col, "Basic", "question", "answer")[0];
+        let card = col.storage.get_card(CardId(cid)).unwrap().unwrap();
+        let mut tmpl = (*col.get_notetype_by_name("Basic").unwrap().unwrap()).clone();
+        tmpl.templates[0].config.q_format = "{{Front}} {{CardID}} {{Deck}} {{Subdeck}}".into();
+        let shown = crate::cards::show(&mut col, cid).unwrap();
+        let text = format!("# nid: {}\n# deck: Lang::Spanish\n{shown}", card.note_id());
+        assert!(render_notes(&mut col, &text, Some(&tmpl), &options()).is_err());
+        col.get_or_create_normal_deck("Lang::Spanish").unwrap();
+        let rendered = render_notes(&mut col, &text, Some(&tmpl), &options()).unwrap();
+        assert!(qa(&rendered[0].front).ends_with(&format!("question {cid} Lang::Spanish Spanish")));
+        assert_eq!(col.storage.get_card(CardId(cid)).unwrap().unwrap(), card);
     }
 
     #[test]

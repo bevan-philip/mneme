@@ -66,9 +66,10 @@ pub fn sync_auth(prefs: &SyncPrefs) -> Result<SyncAuth> {
     };
     let endpoint = prefs
         .current_sync_url
-        .clone()
-        .or_else(|| prefs.custom_sync_url.clone())
-        .filter(|url| !url.is_empty());
+        .as_ref()
+        .filter(|url| !url.is_empty())
+        .or_else(|| prefs.custom_sync_url.as_ref().filter(|url| !url.is_empty()))
+        .cloned();
     let auth = anki_proto::sync::SyncAuth {
         hkey,
         endpoint,
@@ -177,6 +178,20 @@ mod tests {
             "https://sync2.example.net/"
         );
         assert_eq!(auth.io_timeout_secs, Some(DEFAULT_NETWORK_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn empty_redirect_does_not_bypass_a_custom_server() {
+        let prefs = SyncPrefs {
+            sync_key: Some("key".into()),
+            current_sync_url: Some(String::new()),
+            custom_sync_url: Some("https://custom.example.net/".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            sync_auth(&prefs).unwrap().endpoint.unwrap().as_str(),
+            "https://custom.example.net/"
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anki::collection::Collection;
+use anki::timestamp::TimestampSecs;
 use anyhow::Context;
 use anyhow::Result;
 
@@ -35,14 +36,26 @@ fn backup_root(collection_path: &Path) -> Result<PathBuf> {
 /// Back up the (already open) collection through rslib's own backup
 /// machinery, rather than copying the live `.anki2` file: rslib checkpoints
 /// the WAL before reading, so the snapshot reflects committed state instead
-/// of a possibly half-written file, and it writes a real `.colpkg` with
-/// collision-resistant, self-thinning naming. Callers should do this before
-/// any mutating command runs, so a bug in this CLI can't destroy a user's
-/// real data.
+/// of a possibly half-written file, and it thins old `.colpkg` backups.
+/// Callers should do this before any mutating command runs.
 pub fn backup_collection(col: &mut Collection, collection_path: &Path) -> Result<PathBuf> {
     let dir = backup_root(collection_path)?;
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create backup directory {}", dir.display()))?;
+    backup_into(col, dir, TimestampSecs::now())
+}
+
+fn backup_into(col: &mut Collection, dir: PathBuf, now: TimestampSecs) -> Result<PathBuf> {
+    // rslib's collection/backup.rs uses local seconds and File::create,
+    // which truncates on collision. The open collection's exclusive lock
+    // serializes mneme writers through the backup thread's join.
+    let local = now.datetime(now.local_utc_offset()?)?;
+    let target = dir.join(local.format("backup-%Y-%m-%d-%H.%M.%S.colpkg").to_string());
+    anyhow::ensure!(
+        !target.try_exists()?,
+        "backup {} already exists; retry in a second",
+        target.display()
+    );
     col.maybe_backup(dir.clone(), true)
         .context("failed to back up collection")?
         .context("rslib declined to back up an unchanged collection")?
@@ -50,4 +63,28 @@ pub fn backup_collection(col: &mut Collection, collection_path: &Path) -> Result
         .map_err(|_| anyhow::anyhow!("backup thread panicked"))?
         .context("failed to back up collection")?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use anki::collection::CollectionBuilder;
+
+    use super::*;
+
+    #[test]
+    fn refuses_to_replace_a_backup_from_the_same_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut col = CollectionBuilder::new(dir.path().join("collection.anki2"))
+            .build()
+            .unwrap();
+        let now = TimestampSecs(1_700_000_000);
+        let local = now.datetime(now.local_utc_offset().unwrap()).unwrap();
+        let name = format!("backup-{}.colpkg", local.format("%Y-%m-%d-%H.%M.%S"));
+        let existing = dir.path().join(name);
+        std::fs::write(&existing, b"previous backup").unwrap();
+
+        let err = backup_into(&mut col, dir.path().to_owned(), now).unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(std::fs::read(existing).unwrap(), b"previous backup");
+    }
 }

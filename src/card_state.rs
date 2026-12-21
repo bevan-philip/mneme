@@ -1,9 +1,13 @@
+use std::collections::HashSet;
+
 use anki::card::CardId;
 use anki::collection::Collection;
 use anki::search::JoinSearches;
 use anki::search::SearchNode;
 use anki::search::SortMode;
 use anki::search::StateKind;
+use anki::search::TryIntoSearch;
+use anki::services::SchedulerService;
 use anki_proto::scheduler::bury_or_suspend_cards_request::Mode as BuryOrSuspendMode;
 use anyhow::Context;
 use anyhow::Result;
@@ -48,6 +52,19 @@ pub fn parse_flag(value: &str) -> Result<u32> {
     )
 }
 
+/// Like desktop, unbury yesterday's cards before searching or burying any
+/// for today. Plain `timing_today` doesn't do this.
+fn rollover(col: &mut Collection) -> Result<()> {
+    let _ = SchedulerService::sched_timing_today(col)?;
+    Ok(())
+}
+
+pub fn search_cards(col: &mut Collection, search: &str, order: SortMode) -> Result<Vec<CardId>> {
+    let query = search.try_into_search()?;
+    rollover(col)?;
+    Ok(col.search_cards(query, order)?)
+}
+
 /// Resolve the cards to act on: explicit ids (each must exist, so a typo
 /// errors instead of silently matching nothing) or an Anki search. An empty
 /// search would match the whole collection, so it's refused.
@@ -60,7 +77,7 @@ pub fn resolve_cards(
 }
 
 /// `resolve_cards`, with a search's matches in `order`; explicit ids keep
-/// the order they were given in.
+/// the order of their first occurrence, so e.g. Forget logs one reset per card.
 pub fn resolve_cards_sorted(
     col: &mut Collection,
     card_ids: &[i64],
@@ -72,18 +89,24 @@ pub fn resolve_cards_sorted(
             if search.trim().is_empty() {
                 bail!("--search must not be empty (it would match every card)");
             }
-            Ok(col.search_cards(search, order)?)
+            search_cards(col, search, order)
         }
         None => {
             if card_ids.is_empty() {
                 bail!("provide one or more card ids or --search QUERY");
             }
-            for &cid in card_ids {
-                col.storage
-                    .get_card(CardId(cid))?
-                    .with_context(|| format!("no such card: {cid}"))?;
+            let mut seen = HashSet::new();
+            let mut cards = Vec::new();
+            for &id in card_ids {
+                let cid = CardId(id);
+                if seen.insert(cid) {
+                    col.storage
+                        .get_card(cid)?
+                        .with_context(|| format!("no such card: {cid}"))?;
+                    cards.push(cid);
+                }
             }
-            Ok(card_ids.iter().map(|&cid| CardId(cid)).collect())
+            Ok(cards)
         }
     }
 }
@@ -99,6 +122,7 @@ pub fn apply(col: &mut Collection, cards: &[CardId], change: StateChange) -> Res
                 .output
         }
         StateChange::Bury => {
+            rollover(col)?;
             // What Anki's browser and reviewer use for a manual bury.
             col.bury_or_suspend_cards(cards, BuryOrSuspendMode::BuryUser)?
                 .output
@@ -217,6 +241,35 @@ mod tests {
         apply(&mut col, &cards[..1], StateChange::Suspend).unwrap();
         assert_eq!(apply(&mut col, &cards, StateChange::Bury).unwrap(), 1);
         assert_eq!(count(&mut col, "is:suspended"), 1);
+    }
+
+    // A fresh collection is on day zero. A clock skew of more than a week
+    // triggers the same rollover path as yesterday's lastUnburied.
+    fn rollover_pending(col: &mut Collection) {
+        col.set_config_json("lastUnburied", &u32::MAX, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn valid_search_unburies_yesterdays_cards_before_selecting() {
+        let (mut col, cards) = two_cards();
+        apply(&mut col, &cards, StateChange::Bury).unwrap();
+        rollover_pending(&mut col);
+
+        assert!(resolve_cards(&mut col, &[], Some("(")).is_err());
+        assert_eq!(count(&mut col, "is:buried"), 2);
+        let found = resolve_cards(&mut col, &[], Some("is:buried")).unwrap();
+        assert!(found.is_empty());
+        assert_eq!(count(&mut col, "is:buried"), 0);
+    }
+
+    #[test]
+    fn manual_bury_survives_opening_anki_on_the_same_day() {
+        let (mut col, cards) = two_cards();
+        rollover_pending(&mut col);
+        apply(&mut col, &cards, StateChange::Bury).unwrap();
+        let _ = SchedulerService::sched_timing_today(&mut col).unwrap();
+        assert_eq!(count(&mut col, "is:buried"), 2);
     }
 
     #[test]
