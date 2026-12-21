@@ -14,6 +14,7 @@ mod render;
 mod scheduling;
 mod store;
 mod sync;
+mod sync_file;
 mod vendor;
 
 use std::io::Read as _;
@@ -80,6 +81,12 @@ fn main() -> Result<()> {
             let output = ankiweb::normal_sync(&mut col, auth.clone())?;
             print!("{}", ankiweb::describe_sync(&output)?);
             if prefs.media_syncing_enabled() {
+                // Use the server chosen by collection sync for this run, without
+                // writing desktop's pickled preferences.
+                let mut auth = auth;
+                if let Some(endpoint) = output.new_endpoint {
+                    auth.endpoint = Some(endpoint.parse().context("invalid sync redirect")?);
+                }
                 ankiweb::sync_media(&mut col, auth)?;
                 println!("synced media");
             } else {
@@ -146,10 +153,7 @@ fn main() -> Result<()> {
             let mut col = store::open_collection(&collection_path).map_err(open_error_to_anyhow)?;
             match command {
                 MediaCommand::Add { files } => {
-                    for path in files {
-                        let (name, data) = media::read_file(&path)?;
-                        let stored = media::add_file(&mut col, &name, &data)?;
-                        let reference = media::field_reference(&mut col, &stored)?;
+                    for (stored, reference) in media::add_files(&mut col, &files)? {
                         println!("{stored}\t{reference}");
                     }
                 }
@@ -191,6 +195,10 @@ fn read_text(path: &std::path::Path) -> Result<String> {
 }
 
 fn decode_text(bytes: &[u8]) -> Result<String> {
+    Ok(decode_preserving_lines(bytes)?.replace("\r\n", "\n"))
+}
+
+fn decode_preserving_lines(bytes: &[u8]) -> Result<String> {
     let mut text = String::new();
     // `utf8_passthru` keeps invalid UTF-8 an error instead of U+FFFD.
     encoding_rs_io::DecodeReaderBytesBuilder::new()
@@ -198,7 +206,7 @@ fn decode_text(bytes: &[u8]) -> Result<String> {
         .strip_bom(true)
         .build(bytes)
         .read_to_string(&mut text)?;
-    Ok(text.replace("\r\n", "\n"))
+    Ok(text)
 }
 
 /// Print `text`, or write it to `output` byte for byte (shell redirection
@@ -240,12 +248,16 @@ fn run_cards_command(
             fields,
             input,
             refuse_duplicates,
+            allow_missing_cloze,
         } => {
-            let duplicates = cards::Duplicates::refused_if(refuse_duplicates);
+            let options = cards::AddOptions {
+                refuse_duplicates,
+                allow_missing_cloze,
+            };
             if let Some(path) = input {
                 let text = read_text(&path)?;
                 let parsed_notes = cards::parse_note_files_for_add(&text)?;
-                let outcomes = cards::add_many(col, &notetype, &deck, &parsed_notes, duplicates)?;
+                let outcomes = cards::add_many(col, &notetype, &deck, &parsed_notes, options)?;
 
                 let mut failed = 0;
                 for (idx, outcome) in outcomes.iter().enumerate() {
@@ -272,7 +284,7 @@ fn run_cards_command(
                 }
             } else if !fields.is_empty() {
                 let fields = cards::parse_field_args(&fields)?;
-                let added = cards::add(col, &notetype, &deck, &fields, &[], duplicates)?;
+                let added = cards::add(col, &notetype, &deck, &fields, &[], options)?;
                 println!(
                     "added note {} ({} card(s))",
                     added.note_id, added.card_count
@@ -287,11 +299,13 @@ fn run_cards_command(
             create_deck,
             no_write_ids,
             refuse_duplicates,
+            allow_missing_cloze,
         } => {
-            let text = read_text(&input)?;
-            let notes = sync::parse_sync_file(&text)?;
-            let duplicates = cards::Duplicates::refused_if(refuse_duplicates);
-            let outcomes = sync::sync(col, &notes, create_deck, duplicates)?;
+            let options = cards::AddOptions {
+                refuse_duplicates,
+                allow_missing_cloze,
+            };
+            let outcomes = sync_file::run(col, &input, create_deck, !no_write_ids, options)?;
 
             let (mut added, mut updated, mut unchanged, mut failed) = (0, 0, 0, 0);
             for (idx, outcome) in outcomes.iter().enumerate() {
@@ -326,9 +340,6 @@ fn run_cards_command(
             println!("{added} added, {updated} updated, {unchanged} unchanged, {failed} failed");
 
             if added > 0 && !no_write_ids {
-                let written = sync::write_note_ids(&text, &notes, &outcomes);
-                std::fs::write(&input, written)
-                    .with_context(|| format!("failed to write ids back to {}", input.display()))?;
                 println!("wrote {added} new note id(s) to {}", input.display());
             }
             if failed > 0 {

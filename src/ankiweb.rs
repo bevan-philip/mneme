@@ -20,9 +20,11 @@ pub fn normal_sync(col: &mut Collection, auth: SyncAuth) -> Result<SyncOutput> {
 
 /// Sync the media folder with AnkiWeb, as desktop does after a collection
 /// sync: rslib's `sync_media`, which uploads and downloads changed files.
-/// Desktop passes the server's media usn from the collection sync when it
-/// has one, but rslib keeps that private; without it the media syncer
-/// asks the server, as desktop's standalone media sync does.
+/// Desktop's backend forwards the collection sync's private media USN.
+/// Like standalone desktop media sync, pass None to ask the server instead.
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/backend/sync.rs#L384-L390
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/backend/sync.rs#L99-L103
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/sync/media/syncer.rs#L64-L70
 pub fn sync_media(col: &mut Collection, auth: SyncAuth) -> Result<()> {
     let (runtime, client) = runtime_and_client()?;
     let sync = col
@@ -96,7 +98,12 @@ pub fn describe_sync(output: &SyncOutput) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufRead;
+    use std::io::BufReader;
     use std::path::Path;
+    use std::process::Child;
+    use std::process::Command;
+    use std::process::Stdio;
 
     use anki::collection::CollectionBuilder;
     use anki::sync::http_server::SimpleServer;
@@ -111,31 +118,63 @@ mod tests {
     /// rslib's sync server derives this host key from `user:pass`.
     const HKEY: &str = "b2619aa1529dfdc4248e6edbf3c1b2a2b014cf6d";
 
-    /// Start rslib's own sync server on a background thread, returning its
-    /// endpoint URL.
-    fn start_server(base_folder: &Path) -> String {
-        // SAFETY: the only test that touches the environment, and rslib's
-        // server reads its user list from it.
-        unsafe { std::env::set_var("SYNC_USER1", "user:pass") };
+    // rslib reads its user list from the environment. Run the server in a
+    // child so tests don't mutate process-wide state, even when run in parallel.
+    struct Server(Child);
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            // wait() closes stdin, telling the server to stop.
+            let _ = self.0.wait();
+        }
+    }
+
+    fn start_server(base_folder: &Path) -> (Server, String) {
+        let mut server = Server(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ankiweb::tests::sync_server",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("MNEME_TEST_SERVER", base_folder)
+                .env("SYNC_USER1", "user:pass")
+                .env_remove("SYNC_USER2")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let endpoint = BufReader::new(server.0.stdout.as_mut().unwrap())
+            .lines()
+            .map(Result::unwrap)
+            .find(|line| line.starts_with("http://127.0.0.1:"))
+            .expect("sync server exited before announcing its endpoint");
+        (server, endpoint)
+    }
+
+    #[test]
+    #[ignore = "launched in a child process by start_server"]
+    fn sync_server() {
+        let Some(base_folder) = std::env::var_os("MNEME_TEST_SERVER") else {
+            return;
+        };
         let config = SyncServerConfig {
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             base_folder: base_folder.into(),
             ip_header: default_ip_header(),
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
+        block_on(async {
+            let (addr, server) = SimpleServer::make_server(config).await.unwrap();
+            tokio::spawn(server);
+            println!("\nhttp://{addr}/");
+            tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
+                .await
+                .unwrap()
                 .unwrap();
-            runtime.block_on(async {
-                let (addr, server) = SimpleServer::make_server(config).await.unwrap();
-                tx.send(addr).unwrap();
-                server.await.unwrap();
-            });
         });
-        format!("http://{}/", rx.recv().unwrap())
     }
 
     fn auth(endpoint: &str) -> SyncAuth {
@@ -152,15 +191,7 @@ mod tests {
             ("Front".to_string(), front.to_string()),
             ("Back".to_string(), "back".to_string()),
         ];
-        cards::add(
-            col,
-            "Basic",
-            "Default",
-            &fields,
-            &[],
-            cards::Duplicates::Warn,
-        )
-        .unwrap();
+        cards::add(col, "Basic", "Default", &fields, &[], Default::default()).unwrap();
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -172,32 +203,39 @@ mod tests {
     }
 
     #[test]
-    fn media_sync_carries_files_between_collections() {
+    fn media_sync_uploads_desktops_unsynced_replacement() {
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = start_server(&dir.path().join("server"));
-        let open = |name: &str| {
-            let folder = dir.path().join(name);
-            std::fs::create_dir_all(&folder).unwrap();
-            CollectionBuilder::new(folder.join("collection.anki2"))
-                .with_desktop_media_paths()
-                .build()
-                .unwrap()
-        };
+        let (_server, endpoint) = start_server(&dir.path().join("server"));
+        let path = dir.path().join("collection.anki2");
+        let media = dir.path().join("collection.media");
+        let mut desktop = CollectionBuilder::new(&path)
+            .set_media_paths(media.clone(), dir.path().join("collection.media.db2"))
+            .build()
+            .unwrap();
+        crate::media::add_file(&mut desktop, "cat.png", b"old").unwrap();
+        sync_media(&mut desktop, auth(&endpoint)).unwrap();
+        crate::media::trash(&mut desktop, &["cat.png".into()]).unwrap();
+        crate::media::add_file(&mut desktop, "cat.png", b"new").unwrap();
+        drop(desktop);
 
-        let mut col = open("local");
-        crate::media::add_file(&mut col, "cat.png", b"meow").unwrap();
-        sync_media(&mut col, auth(&endpoint)).unwrap();
+        // With a separate media DB the CLI replays the old server version,
+        // overwriting the unsynced file instead of uploading the replacement.
+        let mut cli = crate::store::open_collection(&path).unwrap();
+        sync_media(&mut cli, auth(&endpoint)).unwrap();
+        assert_eq!(std::fs::read(media.join("cat.png")).unwrap(), b"new");
 
-        let mut other = open("other");
+        let mut other = crate::store::open_collection(&dir.path().join("other.anki2")).unwrap();
         sync_media(&mut other, auth(&endpoint)).unwrap();
-        let synced = dir.path().join("other/collection.media/cat.png");
-        assert_eq!(std::fs::read(synced).unwrap(), b"meow");
+        assert_eq!(
+            std::fs::read(dir.path().join("other.media/cat.png")).unwrap(),
+            b"new"
+        );
     }
 
     #[test]
     fn normal_sync_pushes_local_changes_to_the_server() {
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = start_server(&dir.path().join("server"));
+        let (_server, endpoint) = start_server(&dir.path().join("server"));
         let local_path = dir.path().join("local.anki2");
 
         // A first sync against an empty server can only be a full one, which

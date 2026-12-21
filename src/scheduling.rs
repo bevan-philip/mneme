@@ -4,6 +4,7 @@ use anki::collection::Collection;
 use anki::scheduler::new::NewCardDueOrder;
 use anki::scheduler::parse_due_date_str;
 use anki::search::SortMode;
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 
@@ -21,7 +22,26 @@ pub fn set_due(col: &mut Collection, cards: &[CardId], days: &str) -> Result<()>
             "invalid days `{days}`: expected e.g. 0 (today), 1! (tomorrow, and set the interval to 1) or 3-7 (a random day 3 to 7 days away)"
         );
     }
+    check_due_range(days, col.timing_today()?.days_elapsed)?;
     col.set_due_date(cards, days, None)?;
+    Ok(())
+}
+
+/// Check Database resets review days past this to today, well before i32 overflow.
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/storage/card/fix_due_other.sql#L1-L7
+const MAX_DUE_DAY: u32 = 100_000;
+
+fn check_due_range(days: &str, today: u32) -> Result<()> {
+    let max_days = MAX_DUE_DAY
+        .checked_sub(today)
+        .context("today is already past Anki's maximum review day; check the collection date")?;
+    // parse_due_date_str's fields are private. Check both endpoints of the
+    // validated range, as Anki accepts them in either order.
+    for endpoint in days.trim_end_matches('!').split('-') {
+        if endpoint.parse::<u32>()? > max_days {
+            bail!("invalid days `{days}`: use at most {max_days} days from today");
+        }
+    }
     Ok(())
 }
 
@@ -163,7 +183,7 @@ mod tests {
                 "Default",
                 &fields,
                 &[],
-                crate::cards::Duplicates::Warn,
+                Default::default(),
             )
             .unwrap();
         }
@@ -193,6 +213,21 @@ mod tests {
         // grade_now counts from 0: 2 is Good.
         col.grade_now(cards, 2).unwrap();
         col.grade_now(cards, 2).unwrap();
+    }
+
+    #[test]
+    fn repeated_ids_reset_each_card_once_in_first_seen_order() {
+        let (mut col, cards) = new_cards();
+        let ids = [cards[2].0, cards[0].0, cards[2].0];
+        let selection = crate::card_state::resolve_cards(&mut col, &ids, None).unwrap();
+        assert_eq!(selection, [cards[2], cards[0]]);
+        let options = Forget {
+            restore_position: false,
+            reset_counts: false,
+        };
+        forget(&mut col, &selection, options).unwrap();
+        assert_eq!(col.card_stats(cards[2]).unwrap().revlog.len(), 1);
+        assert_eq!(positions(&mut col, &cards), [Some(5), Some(2), Some(4)]);
     }
 
     #[test]
@@ -304,6 +339,13 @@ mod tests {
     }
 
     #[test]
+    fn set_due_limit_is_relative_to_today() {
+        check_due_range("0-99990!", 10).unwrap();
+        let err = check_due_range("99991-0", 10).unwrap_err();
+        assert!(err.to_string().contains("99990 days from today"), "{err}");
+    }
+
+    #[test]
     fn set_due_rejects_bad_days_without_changing_anything() {
         let (mut col, cards) = new_cards();
         let err = set_due(&mut col, &cards, "soon").unwrap_err();
@@ -311,7 +353,10 @@ mod tests {
             err.to_string().starts_with("invalid days `soon`: "),
             "{err}"
         );
-        assert!(set_due(&mut col, &cards, "-1").is_err());
+        for days in ["-1", "2147483648", "0-4294967295!", "100001-1"] {
+            assert!(set_due(&mut col, &cards, days).is_err(), "{days}");
+        }
+        assert!(col.card_stats(cards[0]).unwrap().revlog.is_empty());
         assert_eq!(count(&mut col, "is:new"), 3);
     }
 }

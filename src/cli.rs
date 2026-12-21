@@ -196,12 +196,13 @@ pub enum CardsCommand {
         #[arg(long)]
         input: PathBuf,
     },
-    /// Add a new note (and its generated cards)
+    /// Add a new note (and its generated cards). New notes need a nonempty
+    /// first field. Cloze notes need a deletion unless explicitly confirmed
     Add {
         /// Notetype to use, e.g. "Basic"
         #[arg(long)]
         notetype: String,
-        /// Deck to place the new cards in
+        /// Normal (not filtered) deck to place the new cards in
         #[arg(long)]
         deck: String,
         /// A field value as NAME=VALUE; repeat once per notetype field, in
@@ -223,14 +224,18 @@ pub enum CardsCommand {
         /// dialog does
         #[arg(long)]
         refuse_duplicates: bool,
+        /// Confirm adding new cloze notes without a deletion, as in Anki's Add dialog
+        #[arg(long)]
+        allow_missing_cloze: bool,
     },
     /// Add or update notes from a note file, making the file the source of
     /// truth. Each note block may carry `# notetype:`, `# deck:` and
     /// `# tags:` headers (later blocks inherit any the first block sets) and
     /// a `# nid:` header: blocks with a nid update that note, blocks without
     /// one are added and get their new nid written back into the file.
-    /// Everything is validated before anything is written. Notes removed
-    /// from the file are left alone in Anki.
+    /// Each nid must be unique. The file is validated before writing, then
+    /// each note is synced independently. Notes removed from the file are
+    /// left alone in Anki.
     Sync {
         /// Note file to sync (same format as `cards add --input`)
         #[arg(long)]
@@ -238,13 +243,17 @@ pub enum CardsCommand {
         /// Create any deck named in the file that doesn't exist yet
         #[arg(long)]
         create_deck: bool,
-        /// Don't write new note ids back into the file
+        /// Don't write new note ids back into the file. Running again will
+        /// try to add those notes again
         #[arg(long)]
         no_write_ids: bool,
         /// Refuse to add a note that duplicates an existing one, as `cards
         /// add --refuse-duplicates` does (edited notes are only warned about)
         #[arg(long)]
         refuse_duplicates: bool,
+        /// Confirm adding new cloze notes without a deletion, as in Anki's Add dialog
+        #[arg(long)]
+        allow_missing_cloze: bool,
     },
     /// Render cards to HTML the way Anki's card previewer shows them: one
     /// `<name>-front.html` and one `<name>-back.html` per card, each a

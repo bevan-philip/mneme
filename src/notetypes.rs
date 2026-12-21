@@ -435,7 +435,7 @@ mod tests {
             "Default",
             &fields,
             &[],
-            crate::cards::Duplicates::Warn,
+            Default::default(),
         )
         .unwrap();
         crate::cards::add(
@@ -444,7 +444,7 @@ mod tests {
             "Default",
             &fields,
             &[],
-            crate::cards::Duplicates::Warn,
+            Default::default(),
         )
         .unwrap();
         let schema = |col: &Collection| col.sync_meta().unwrap().schema;

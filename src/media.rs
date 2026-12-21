@@ -1,6 +1,9 @@
+use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 
 use anki::collection::Collection;
+use anki::media::MediaManager;
 use anki::services::CardRenderingService as _;
 use anki::services::MediaService;
 use anki_proto::generic;
@@ -21,7 +24,7 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 
 /// Read a file to add to the media folder: its name, which is all desktop
 /// keeps of the path, and its bytes.
-pub fn read_file(path: &Path) -> Result<(String, Vec<u8>)> {
+fn read_file(path: &Path) -> Result<(String, Vec<u8>)> {
     let name = path
         .file_name()
         .with_context(|| format!("{} has no file name", path.display()))?
@@ -30,6 +33,47 @@ pub fn read_file(path: &Path) -> Result<(String, Vec<u8>)> {
         .to_string();
     let data = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     Ok((name, data))
+}
+
+/// Validate and snapshot a batch before writing any of it. Stage bytes on
+/// disk so memory scales with the largest individual attachment.
+pub fn add_files(col: &mut Collection, paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    let mut add = |name: &str, data: &[u8]| -> Result<_> {
+        let stored = add_file(col, name, data)?;
+        let reference = field_reference(col, &stored)?;
+        Ok((stored, reference))
+    };
+    if let [path] = paths {
+        let (name, data) = read_file(path)?;
+        return Ok(vec![add(&name, &data)?]);
+    }
+
+    // Normalization is private and can even leave an empty filename. Use
+    // the real writer against a disposable media folder and database.
+    // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/media/files.rs#L165-L182
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mneme-media-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let staging = builder.tempdir()?;
+    let folder = staging.path().join("media");
+    let scratch = MediaManager::new(&folder, ":memory:")?;
+    let mut entries = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let (name, data) = read_file(path)?;
+        let stored = scratch
+            .add_file(&name, &data)
+            .with_context(|| format!("invalid media input {}", path.display()))?;
+        // Keep snapshots separate even when names normalize identically.
+        // Only the real collection should decide which name wins a collision.
+        let snapshot = staging.path().join(index.to_string());
+        fs::rename(folder.join(stored.as_ref()), &snapshot)?;
+        entries.push((name, snapshot));
+    }
+    entries
+        .into_iter()
+        .map(|(name, snapshot)| add(&name, &fs::read(snapshot)?))
+        .collect()
 }
 
 /// Add `data` to the media folder as `name`, returning the name it was
@@ -194,7 +238,7 @@ mod tests {
             "Default",
             &fields,
             &[],
-            crate::cards::Duplicates::Warn,
+            Default::default(),
         )
         .unwrap()
         .note_id;
@@ -217,6 +261,52 @@ mod tests {
         restore_trash(&mut col).unwrap();
         assert_eq!(std::fs::read(media.join("unused.png")).unwrap(), b"unused");
         assert!(media.join("used.png").exists());
+    }
+
+    #[test]
+    fn missing_input_leaves_the_entire_media_batch_unwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut col = crate::store::open_collection(&dir.path().join("collection.anki2")).unwrap();
+        let paths = [dir.path().join("cat.png"), dir.path().join("dog.png")];
+        std::fs::write(&paths[0], b"cat").unwrap();
+        assert!(add_files(&mut col, &paths).is_err());
+        let media = dir.path().join("collection.media");
+        assert!(!media.join("cat.png").exists());
+
+        std::fs::write(&paths[1], b"puppy").unwrap();
+        let added = add_files(&mut col, &paths).unwrap();
+        assert_eq!(added[0].0, "cat.png");
+        assert_eq!(added[1].0, "dog.png");
+        assert_eq!(std::fs::read(media.join("cat.png")).unwrap(), b"cat");
+        assert_eq!(std::fs::read(media.join("dog.png")).unwrap(), b"puppy");
+    }
+
+    #[test]
+    fn invalid_normalized_name_leaves_the_entire_media_batch_unwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut col = crate::store::open_collection(&dir.path().join("collection.anki2")).unwrap();
+        let paths = [dir.path().join("cat.png"), dir.path().join("[]")];
+        for path in &paths {
+            fs::write(path, b"content").unwrap();
+        }
+        let err = add_files(&mut col, &paths).unwrap_err();
+        assert!(err.to_string().contains("[]"));
+        assert!(!dir.path().join("collection.media/cat.png").exists());
+        assert!(!dir.path().join("collection.media.db2").exists());
+    }
+
+    #[test]
+    fn batch_keeps_distinct_bytes_when_names_normalize_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut col = crate::store::open_collection(&dir.path().join("collection.anki2")).unwrap();
+        let paths = [dir.path().join("cat.png"), dir.path().join("[cat].png")];
+        fs::write(&paths[0], b"one").unwrap();
+        fs::write(&paths[1], b"two").unwrap();
+        let added = add_files(&mut col, &paths).unwrap();
+        let media = dir.path().join("collection.media");
+        assert_eq!(added[0].0, "cat.png");
+        assert_eq!(fs::read(media.join(&added[0].0)).unwrap(), b"one");
+        assert_eq!(fs::read(media.join(&added[1].0)).unwrap(), b"two");
     }
 
     #[test]

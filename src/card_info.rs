@@ -154,7 +154,7 @@ mod tests {
     use anki_proto::cards::FsrsMemoryState;
 
     use super::*;
-    use crate::cards::Duplicates;
+    use crate::cards::AddOptions;
 
     fn fake_time(secs: i64, format: &str) -> Result<String> {
         let kind = if format.contains("%H") {
@@ -260,7 +260,10 @@ mod tests {
                 "Default",
                 &fields(front),
                 &[],
-                Duplicates::Refuse,
+                AddOptions {
+                    refuse_duplicates: true,
+                    ..Default::default()
+                },
             )
             .unwrap();
         }
