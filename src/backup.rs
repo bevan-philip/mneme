@@ -4,10 +4,21 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anki::collection::Collection;
+use anki::collection::CollectionBuilder;
 use anyhow::Context;
 use anyhow::Result;
+use rusqlite::Connection;
+use rusqlite::backup::StepResult;
 
+use crate::integrity;
 use crate::paths;
+
+pub struct Backup {
+    /// The directory holding this collection's backups.
+    pub dir: PathBuf,
+    /// What `integrity::check` found in the backed-up collection.
+    pub damage: Vec<String>,
+}
 
 /// A directory unique to this exact collection file, since rslib's own
 /// backup thinning treats every file in the directory it's given as one
@@ -35,19 +46,41 @@ fn backup_root(collection_path: &Path) -> Result<PathBuf> {
 }
 
 /// Back up the (already open) collection through rslib's own backup
-/// machinery, rather than copying the live `.anki2` file: rslib checkpoints
-/// the WAL before reading, so the snapshot reflects committed state instead
-/// of a possibly half-written file, and it thins old `.colpkg` backups.
+/// machinery, which writes a `.colpkg` and thins old ones, working from a
+/// `snapshot` so the live collection stays locked.
 /// Callers should do this before any mutating command runs.
-pub fn backup_collection(col: &mut Collection, collection_path: &Path) -> Result<PathBuf> {
+pub fn backup_collection(col: &Collection, collection_path: &Path) -> Result<Backup> {
     let dir = backup_root(collection_path)?;
     fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create backup directory {}", dir.display()))?;
-    backup_into(col, &dir)?;
-    Ok(dir)
+    let damage = backup_into(col, &dir)?;
+    Ok(Backup { dir, damage })
 }
 
-fn backup_into(col: &mut Collection, dir: &Path) -> Result<()> {
+/// Copy the collection, page for page, to a new file in `dir` and open that.
+///
+/// rslib's `maybe_backup` reads the collection file itself. On Unix, closing
+/// any descriptor for a file drops all of the process's POSIX locks on it,
+/// SQLite's included, so calling it on the live collection lets Anki open
+/// and write the same file while we're still using it. That corrupts it.
+/// https://sqlite.org/howtocorrupt.html (section 2.2)
+/// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/collection/backup.rs#L41-L42
+fn snapshot(col: &Collection, dir: &Path) -> Result<Collection> {
+    let path = dir.join("collection.anki2");
+    let mut copy = Connection::open(&path)?;
+    let step = rusqlite::backup::Backup::new(col.storage.db(), &mut copy)?.step(-1)?;
+    anyhow::ensure!(step == StepResult::Done, "incomplete snapshot: {step:?}");
+    drop(copy);
+    Ok(CollectionBuilder::new(path).build()?)
+}
+
+/// Returns the damage found in what was backed up.
+fn backup_into(col: &Collection, dir: &Path) -> Result<Vec<String>> {
+    let scratch = tempfile::tempdir_in(dir)?;
+    let mut snapshot =
+        snapshot(col, scratch.path()).context("failed to snapshot the collection")?;
+    let damage = integrity::check(&snapshot)?;
+
     // The writer picks its own local second and truncates any existing file.
     // Thinning only needs filenames, so let rslib prune empty stand-ins instead.
     // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/collection/backup.rs#L84-L111
@@ -66,7 +99,7 @@ fn backup_into(col: &mut Collection, dir: &Path) -> Result<()> {
             previous.insert(name);
         }
     }
-    write_backup(col, staging.path())?;
+    write_backup(&mut snapshot, staging.path())?;
 
     let mut written = None;
     for entry in fs::read_dir(staging.path())? {
@@ -78,6 +111,10 @@ fn backup_into(col: &mut Collection, dir: &Path) -> Result<()> {
         }
     }
     publish(&written.context("rslib produced no backup file")?, dir)?;
+    if !damage.is_empty() {
+        // Every healthy backup is older than this one, so keep them all.
+        return Ok(damage);
+    }
     // Only prune after the replacement recovery point is safely in place.
     for obsolete in previous {
         let path = dir.join(obsolete);
@@ -85,7 +122,7 @@ fn backup_into(col: &mut Collection, dir: &Path) -> Result<()> {
             eprintln!("warning: failed to prune {}: {err}", path.display());
         }
     }
-    Ok(())
+    Ok(damage)
 }
 
 fn write_backup(col: &mut Collection, staging: &Path) -> Result<()> {
@@ -113,9 +150,9 @@ fn publish(written: &Path, dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use anki::collection::CollectionBuilder;
-
     use super::*;
+    use crate::integrity::tests::damage_index;
+    use crate::store::tests::another_process_can_open;
 
     #[test]
     fn refuses_a_collision_on_the_name_chosen_by_the_backup_thread() {
@@ -139,9 +176,49 @@ mod tests {
     }
 
     #[test]
-    fn publishes_a_real_package_and_applies_rslib_retention() {
+    fn a_damaged_collection_is_backed_up_without_pruning_older_backups() {
         let dir = tempfile::tempdir().unwrap();
         let mut col = CollectionBuilder::new(dir.path().join("collection.anki2"))
+            .build()
+            .unwrap();
+        let fields = [("Front".into(), "q".into()), ("Back".into(), "a".into())];
+        crate::cards::add(
+            &mut col,
+            "Basic",
+            "Default",
+            &fields,
+            &[],
+            Default::default(),
+        )
+        .unwrap();
+        damage_index(&col);
+        let backups = tempfile::tempdir().unwrap();
+        // The next test shows a healthy backup prunes the first of these.
+        for hour in [12, 13] {
+            let name = format!("backup-2020-01-01-{hour}.00.00.colpkg");
+            fs::write(backups.path().join(name), b"older").unwrap();
+        }
+
+        let damage = backup_into(&col, backups.path()).unwrap();
+        assert_eq!(damage, integrity::check(&col).unwrap());
+        assert!(!damage.is_empty());
+        assert_eq!(fs::read_dir(backups.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn the_collection_stays_locked_after_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("collection.anki2");
+        let col = CollectionBuilder::new(&path).build().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        backup_into(&col, backups.path()).unwrap();
+        assert!(!another_process_can_open(&path));
+    }
+
+    #[test]
+    fn publishes_a_real_package_and_applies_rslib_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let col = CollectionBuilder::new(dir.path().join("collection.anki2"))
             .build()
             .unwrap();
         let backups = tempfile::tempdir_in(dir.path()).unwrap();
@@ -150,7 +227,7 @@ mod tests {
         fs::write(&older, b"obsolete").unwrap();
         fs::write(&newer, b"keep").unwrap();
 
-        backup_into(&mut col, backups.path()).unwrap();
+        backup_into(&col, backups.path()).unwrap();
         assert!(!older.exists());
         assert_eq!(fs::read(&newer).unwrap(), b"keep");
         let mut packages = fs::read_dir(backups.path())

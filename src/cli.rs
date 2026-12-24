@@ -62,6 +62,50 @@ pub enum Command {
     Sync,
 }
 
+impl Command {
+    /// Whether this command can modify `collection.anki2` (the media folder
+    /// and its database are separate).
+    pub fn writes_collection(&self) -> bool {
+        match self {
+            Command::Profile { .. } | Command::Backup => false,
+            Command::Sync => true,
+            Command::Decks { command } => match command {
+                DecksCommand::List => false,
+                DecksCommand::Add { .. } | DecksCommand::Delete { .. } => true,
+            },
+            Command::Notetypes { command } => match command {
+                NotetypesCommand::List | NotetypesCommand::Show { .. } => false,
+                NotetypesCommand::Edit { .. }
+                | NotetypesCommand::Add { .. }
+                | NotetypesCommand::Delete { .. } => true,
+            },
+            Command::Media { command } => match command {
+                MediaCommand::Add { .. } | MediaCommand::RestoreTrash => false,
+                // Renaming a file updates the notes using it.
+                MediaCommand::Check { .. } => true,
+            },
+            Command::Cards { command } => match command {
+                CardsCommand::Show { .. } | CardsCommand::Render { .. } => false,
+                // Searching can unbury yesterday's cards (`card_state::rollover`).
+                CardsCommand::List { .. } => true,
+                CardsCommand::Info(cards) => cards.search.is_some(),
+                CardsCommand::Edit { .. }
+                | CardsCommand::Add { .. }
+                | CardsCommand::Sync { .. }
+                | CardsCommand::Suspend(_)
+                | CardsCommand::Unsuspend(_)
+                | CardsCommand::Bury(_)
+                | CardsCommand::Unbury(_)
+                | CardsCommand::Delete { .. }
+                | CardsCommand::SetDue { .. }
+                | CardsCommand::Forget { .. }
+                | CardsCommand::Reposition { .. }
+                | CardsCommand::Flag { .. } => true,
+            },
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum MediaCommand {
     /// Add files to the media folder, as Anki's editor does when you attach
