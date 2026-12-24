@@ -111,6 +111,10 @@ fn backup_into(col: &Collection, dir: &Path) -> Result<Vec<String>> {
         }
     }
     publish(&written.context("rslib produced no backup file")?, dir)?;
+    if !damage.is_empty() {
+        // Every healthy backup is older than this one, so keep them all.
+        return Ok(damage);
+    }
     // Only prune after the replacement recovery point is safely in place.
     for obsolete in previous {
         let path = dir.join(obsolete);
@@ -147,6 +151,7 @@ fn publish(written: &Path, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrity::tests::damage_index;
     use crate::store::tests::another_process_can_open;
 
     #[test]
@@ -168,6 +173,36 @@ mod tests {
         let err = publish(&written.path(), dir.path()).unwrap_err();
         assert!(err.to_string().contains("already exists"));
         assert_eq!(fs::read(existing).unwrap(), b"previous backup");
+    }
+
+    #[test]
+    fn a_damaged_collection_is_backed_up_without_pruning_older_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut col = CollectionBuilder::new(dir.path().join("collection.anki2"))
+            .build()
+            .unwrap();
+        let fields = [("Front".into(), "q".into()), ("Back".into(), "a".into())];
+        crate::cards::add(
+            &mut col,
+            "Basic",
+            "Default",
+            &fields,
+            &[],
+            Default::default(),
+        )
+        .unwrap();
+        damage_index(&col);
+        let backups = tempfile::tempdir().unwrap();
+        // The next test shows a healthy backup prunes the first of these.
+        for hour in [12, 13] {
+            let name = format!("backup-2020-01-01-{hour}.00.00.colpkg");
+            fs::write(backups.path().join(name), b"older").unwrap();
+        }
+
+        let damage = backup_into(&col, backups.path()).unwrap();
+        assert_eq!(damage, integrity::check(&col).unwrap());
+        assert!(!damage.is_empty());
+        assert_eq!(fs::read_dir(backups.path()).unwrap().count(), 3);
     }
 
     #[test]

@@ -69,7 +69,7 @@ fn main() -> Result<()> {
                 );
                 if !backup.damage.is_empty() {
                     eprintln!(
-                        "warning: the collection is damaged, and so is this backup:\n{}",
+                        "warning: the collection is damaged, and so is this backup (older ones were all kept):\n{}",
                         integrity::describe(&backup.damage)
                     );
                 }
