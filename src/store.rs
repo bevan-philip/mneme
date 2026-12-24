@@ -43,8 +43,55 @@ pub fn open_collection(collection_path: &Path) -> Result<Collection, OpenError> 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::io::Write;
+    use std::process::Command;
+    use std::process::Stdio;
+
     use super::*;
+
+    /// Whether another process can open the collection. It has to be another
+    /// process: POSIX locks never conflict within one, and SQLite hides that
+    /// by tracking its own connections.
+    pub fn another_process_can_open(collection_path: &Path) -> bool {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::open_from_stdin",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{}", collection_path.display()).unwrap();
+        drop(stdin);
+        let output = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        match (output.contains("<opened>"), output.contains("<locked>")) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => panic!("unexpected child output: {output}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "launched in a child process by another_process_can_open"]
+    fn open_from_stdin() {
+        let mut path = String::new();
+        std::io::stdin().read_line(&mut path).unwrap();
+        if path.is_empty() {
+            return;
+        }
+        match CollectionBuilder::new(path.trim_end()).build() {
+            Ok(_) => println!("<opened>"),
+            Err(AnkiError::DbError { source }) if source.kind == DbErrorKind::Locked => {
+                println!("<locked>")
+            }
+            Err(err) => panic!("{err:?}"),
+        }
+    }
 
     #[test]
     fn blocked_media_folder_returns_an_error() {
