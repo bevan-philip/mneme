@@ -535,6 +535,12 @@ fn open_error_to_anyhow(err: store::OpenError) -> anyhow::Error {
         store::OpenError::Locked => {
             anyhow::anyhow!("Anki's collection is locked; please close Anki Desktop and try again")
         }
+        store::OpenError::LeftoverWal(wal) => anyhow::anyhow!(
+            "{} exists, so Anki is open, or Anki or mneme-anki was killed while using the \
+             collection. Please close Anki Desktop and try again; if it wasn't running, open and \
+             close it once to recover the collection",
+            wal.display()
+        ),
         store::OpenError::Other(err) => {
             anyhow::Error::from(err).context("failed to open collection")
         }

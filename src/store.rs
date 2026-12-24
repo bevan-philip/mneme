@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::path::PathBuf;
 
 use anki::collection::Collection;
 use anki::collection::CollectionBuilder;
@@ -8,12 +9,34 @@ use anki::error::DbErrorKind;
 use crate::paths;
 
 /// Opening the collection can fail because Anki desktop already has it open
-/// (a locked sqlite database); that case gets its own variant so callers can
-/// show a clean message instead of rslib's raw sqlite error.
+/// (a locked sqlite database, or one with a WAL: see `leftover_wal`); those
+/// cases get their own variants so callers can show a clean message instead of
+/// rslib's raw sqlite error.
 #[derive(Debug)]
 pub enum OpenError {
     Locked,
+    LeftoverWal(PathBuf),
     Other(AnkiError),
+}
+
+/// The collection's write-ahead log, if there is one. SQLite creates it on
+/// opening the collection and deletes it on a clean close, so it means Anki
+/// is running, or that whatever last used the collection was killed.
+///
+/// Anki's lock can't settle which on Unix: Anki loses it at its first
+/// automatic backup (see `backup::snapshot`). Opening the collection then
+/// would succeed, and corrupt it, so this has to be checked beforehand.
+/// Windows locks belong to the file handle and survive, so there the lock is
+/// enough, and SQLite can safely recover a WAL nobody holds.
+fn leftover_wal(collection_path: &Path) -> Option<PathBuf> {
+    if cfg!(not(unix)) {
+        return None;
+    }
+    // SQLite keeps the WAL beside the real file, not beside a symlink to it.
+    let mut wal = collection_path.canonicalize().ok()?.into_os_string();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    wal.exists().then_some(wal)
 }
 
 /// Open a collection file the same way Anki desktop does. rslib has no
@@ -21,6 +44,9 @@ pub enum OpenError {
 /// bookkeeping, so we always go through this rather than touching sqlite
 /// directly.
 pub fn open_collection(collection_path: &Path) -> Result<Collection, OpenError> {
+    if let Some(wal) = leftover_wal(collection_path) {
+        return Err(OpenError::LeftoverWal(wal));
+    }
     // Desktop's media_paths_from_col_path() returns .media.db2. Collection.reopen()
     // passes it to the backend, which calls set_media_paths() directly.
     // https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/pylib/anki/media.py#L23-L26
@@ -91,6 +117,37 @@ pub mod tests {
             }
             Err(err) => panic!("{err:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_collection_anki_has_open_but_no_longer_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("collection.anki2");
+        let mut anki = CollectionBuilder::new(&path).build().unwrap();
+        assert!(!another_process_can_open(&path));
+        anki.maybe_backup(dir.path().to_owned(), true)
+            .unwrap()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+
+        let link = dir.path().join("link.anki2");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        for path in [&path, &link] {
+            assert!(matches!(
+                open_collection(path),
+                Err(OpenError::LeftoverWal(_))
+            ));
+        }
+        // If this fails, rslib keeps its lock now, and `leftover_wal` and
+        // `backup::snapshot` may no longer be needed.
+        assert!(another_process_can_open(&path));
+
+        drop(anki);
+        assert!(open_collection(&path).is_ok());
+        assert!(open_collection(&path).is_ok());
     }
 
     #[test]
