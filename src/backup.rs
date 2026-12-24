@@ -7,7 +7,15 @@ use anki::collection::Collection;
 use anyhow::Context;
 use anyhow::Result;
 
+use crate::integrity;
 use crate::paths;
+
+pub struct Backup {
+    /// The directory holding this collection's backups.
+    pub dir: PathBuf,
+    /// What `integrity::check` found in the backed-up collection.
+    pub damage: Vec<String>,
+}
 
 /// A directory unique to this exact collection file, since rslib's own
 /// backup thinning treats every file in the directory it's given as one
@@ -39,12 +47,13 @@ fn backup_root(collection_path: &Path) -> Result<PathBuf> {
 /// the WAL before reading, so the snapshot reflects committed state instead
 /// of a possibly half-written file, and it thins old `.colpkg` backups.
 /// Callers should do this before any mutating command runs.
-pub fn backup_collection(col: &mut Collection, collection_path: &Path) -> Result<PathBuf> {
+pub fn backup_collection(col: &mut Collection, collection_path: &Path) -> Result<Backup> {
     let dir = backup_root(collection_path)?;
     fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create backup directory {}", dir.display()))?;
+    let damage = integrity::check(col)?;
     backup_into(col, &dir)?;
-    Ok(dir)
+    Ok(Backup { dir, damage })
 }
 
 fn backup_into(col: &mut Collection, dir: &Path) -> Result<()> {

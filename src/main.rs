@@ -5,6 +5,7 @@ mod card_state;
 mod cards;
 mod cli;
 mod decks;
+mod integrity;
 mod media;
 mod notetypes;
 mod paths;
@@ -41,6 +42,7 @@ fn main() -> Result<()> {
             "could not determine the Anki2 data directory for this platform; pass --anki2-root",
         )?;
     let requested_profile = cli.profile.as_deref().map(std::path::Path::as_os_str);
+    let writes = cli.command.writes_collection();
 
     match cli.command {
         Command::Profile {
@@ -58,13 +60,18 @@ fn main() -> Result<()> {
         Command::Backup => {
             let profile_name = profile::resolve_profile(&anki2_root, requested_profile)?;
             let collection_path = paths::collection_path(&anki2_root, &profile_name);
-            let mut col = store::open_collection(&collection_path).map_err(open_error_to_anyhow)?;
-            let dest = backup::backup_collection(&mut col, &collection_path)?;
-            println!(
-                "backed up {} to {}",
-                collection_path.display(),
-                dest.display()
-            );
+            with_collection(&collection_path, writes, |col| {
+                let backup = backup::backup_collection(col, &collection_path)?;
+                println!(
+                    "backed up {} to {}",
+                    collection_path.display(),
+                    backup.dir.display()
+                );
+                if !backup.damage.is_empty() {
+                    eprintln!("warning: the collection is damaged, and so is this backup");
+                }
+                Ok(())
+            })?;
         }
         Command::Sync => {
             let profile_name = profile::resolve_profile(&anki2_root, requested_profile)?;
@@ -73,112 +80,121 @@ fn main() -> Result<()> {
             // that was never logged in fails without a pointless backup.
             let prefs = prefs::read_sync_prefs(&anki2_root, &profile_name)?;
             let auth = prefs::sync_auth(&prefs)?;
-            let mut col = store::open_collection(&collection_path).map_err(open_error_to_anyhow)?;
-            backup::backup_collection(&mut col, &collection_path)?;
-            if let Some(user) = &prefs.sync_user {
-                println!("syncing as {user}");
-            }
-            let output = ankiweb::normal_sync(&mut col, auth.clone())?;
-            print!("{}", ankiweb::describe_sync(&output)?);
-            if prefs.media_syncing_enabled() {
-                // Use the server chosen by collection sync for this run, without
-                // writing desktop's pickled preferences.
-                let mut auth = auth;
-                if let Some(endpoint) = output.new_endpoint {
-                    auth.endpoint = Some(endpoint.parse().context("invalid sync redirect")?);
+            with_collection(&collection_path, writes, |col| {
+                backup::backup_collection(col, &collection_path)?;
+                if let Some(user) = &prefs.sync_user {
+                    println!("syncing as {user}");
                 }
-                ankiweb::sync_media(&mut col, auth)?;
-                println!("synced media");
-            } else {
-                println!("media not synced (turned off in this profile's preferences)");
-            }
+                let output = ankiweb::normal_sync(col, auth.clone())?;
+                print!("{}", ankiweb::describe_sync(&output)?);
+                if prefs.media_syncing_enabled() {
+                    // Use the server chosen by collection sync for this run, without
+                    // writing desktop's pickled preferences.
+                    let mut auth = auth;
+                    if let Some(endpoint) = output.new_endpoint {
+                        auth.endpoint = Some(endpoint.parse().context("invalid sync redirect")?);
+                    }
+                    ankiweb::sync_media(col, auth)?;
+                    println!("synced media");
+                } else {
+                    println!("media not synced (turned off in this profile's preferences)");
+                }
+                Ok(())
+            })?;
         }
         Command::Decks { command } => {
             let profile_name = profile::resolve_profile(&anki2_root, requested_profile)?;
             let collection_path = paths::collection_path(&anki2_root, &profile_name);
-            let mut col = store::open_collection(&collection_path).map_err(open_error_to_anyhow)?;
-            match command {
-                DecksCommand::List => {
-                    print!("{}", decks::list_decks(&mut col)?);
+            with_collection(&collection_path, writes, |col| {
+                match command {
+                    DecksCommand::List => {
+                        print!("{}", decks::list_decks(col)?);
+                    }
+                    DecksCommand::Add { name } => {
+                        let deck_id = decks::add_deck(col, &name)?;
+                        println!("created deck {name} ({deck_id})");
+                    }
+                    DecksCommand::Delete { name, backup } => {
+                        let deck_id = decks::resolve_deck(col, &name)?;
+                        backup_if(backup, col, &collection_path)?;
+                        let deleted = decks::delete_deck(col, deck_id)?;
+                        println!("{}", decks::describe_deletion(&deleted));
+                    }
                 }
-                DecksCommand::Add { name } => {
-                    let deck_id = decks::add_deck(&mut col, &name)?;
-                    println!("created deck {name} ({deck_id})");
-                }
-                DecksCommand::Delete { name, backup } => {
-                    let deck_id = decks::resolve_deck(&col, &name)?;
-                    backup_if(backup, &mut col, &collection_path)?;
-                    let deleted = decks::delete_deck(&mut col, deck_id)?;
-                    println!("{}", decks::describe_deletion(&deleted));
-                }
-            }
+                Ok(())
+            })?;
         }
         Command::Notetypes { command } => {
             let profile_name = profile::resolve_profile(&anki2_root, requested_profile)?;
             let collection_path = paths::collection_path(&anki2_root, &profile_name);
-            let mut col = store::open_collection(&collection_path).map_err(open_error_to_anyhow)?;
-            match command {
-                NotetypesCommand::List => {
-                    print!("{}", notetypes::list_notetypes(&mut col)?);
-                }
-                NotetypesCommand::Show { name, full, output } => {
-                    emit(&notetypes::show_notetype(&mut col, &name, full)?, output)?;
-                }
-                NotetypesCommand::Edit { name, input } => {
-                    let text = read_text(&input)?;
-                    match notetypes::edit_notetype(&mut col, &name, &text)? {
-                        notetypes::EditOutcome::Updated => println!("updated notetype {name}"),
-                        notetypes::EditOutcome::Unchanged => {
-                            println!("notetype {name} unchanged")
+            with_collection(&collection_path, writes, |col| {
+                match command {
+                    NotetypesCommand::List => {
+                        print!("{}", notetypes::list_notetypes(col)?);
+                    }
+                    NotetypesCommand::Show { name, full, output } => {
+                        emit(&notetypes::show_notetype(col, &name, full)?, output)?;
+                    }
+                    NotetypesCommand::Edit { name, input } => {
+                        let text = read_text(&input)?;
+                        match notetypes::edit_notetype(col, &name, &text)? {
+                            notetypes::EditOutcome::Updated => println!("updated notetype {name}"),
+                            notetypes::EditOutcome::Unchanged => {
+                                println!("notetype {name} unchanged")
+                            }
                         }
                     }
+                    NotetypesCommand::Add { name, from, input } => {
+                        let text = input.as_deref().map(read_text).transpose()?;
+                        let (id, name) =
+                            notetypes::add_notetype(col, &name, &from, text.as_deref())?;
+                        println!("created notetype {name} ({id})");
+                    }
+                    NotetypesCommand::Delete { name, backup } => {
+                        let notetype_id = notetypes::resolve_for_delete(col, &name)?;
+                        backup_if(backup, col, &collection_path)?;
+                        let deleted = notetypes::delete_notetype(col, notetype_id)?;
+                        println!("{}", notetypes::describe_deletion(&deleted));
+                    }
                 }
-                NotetypesCommand::Add { name, from, input } => {
-                    let text = input.as_deref().map(read_text).transpose()?;
-                    let (id, name) =
-                        notetypes::add_notetype(&mut col, &name, &from, text.as_deref())?;
-                    println!("created notetype {name} ({id})");
-                }
-                NotetypesCommand::Delete { name, backup } => {
-                    let notetype_id = notetypes::resolve_for_delete(&mut col, &name)?;
-                    backup_if(backup, &mut col, &collection_path)?;
-                    let deleted = notetypes::delete_notetype(&mut col, notetype_id)?;
-                    println!("{}", notetypes::describe_deletion(&deleted));
-                }
-            }
+                Ok(())
+            })?;
         }
         Command::Media { command } => {
             let profile_name = profile::resolve_profile(&anki2_root, requested_profile)?;
             let collection_path = paths::collection_path(&anki2_root, &profile_name);
-            let mut col = store::open_collection(&collection_path).map_err(open_error_to_anyhow)?;
-            match command {
-                MediaCommand::Add { files } => {
-                    for (stored, reference) in media::add_files(&mut col, &files)? {
-                        println!("{stored}\t{reference}");
+            with_collection(&collection_path, writes, |col| {
+                match command {
+                    MediaCommand::Add { files } => {
+                        for (stored, reference) in media::add_files(col, &files)? {
+                            println!("{stored}\t{reference}");
+                        }
+                    }
+                    MediaCommand::Check { delete_unused } => {
+                        let report = media::check(col)?;
+                        print!("{}", media::describe_check(&report));
+                        if delete_unused && !report.unused.is_empty() {
+                            media::trash(col, &report.unused)?;
+                            println!(
+                                "moved {} unused file(s) to Anki's media trash",
+                                report.unused.len()
+                            );
+                        }
+                    }
+                    MediaCommand::RestoreTrash => {
+                        media::restore_trash(col)?;
+                        println!("restored the media trash");
                     }
                 }
-                MediaCommand::Check { delete_unused } => {
-                    let report = media::check(&mut col)?;
-                    print!("{}", media::describe_check(&report));
-                    if delete_unused && !report.unused.is_empty() {
-                        media::trash(&mut col, &report.unused)?;
-                        println!(
-                            "moved {} unused file(s) to Anki's media trash",
-                            report.unused.len()
-                        );
-                    }
-                }
-                MediaCommand::RestoreTrash => {
-                    media::restore_trash(&mut col)?;
-                    println!("restored the media trash");
-                }
-            }
+                Ok(())
+            })?;
         }
         Command::Cards { command } => {
             let profile_name = profile::resolve_profile(&anki2_root, requested_profile)?;
             let collection_path = paths::collection_path(&anki2_root, &profile_name);
-            let mut col = store::open_collection(&collection_path).map_err(open_error_to_anyhow)?;
-            run_cards_command(&mut col, &collection_path, command)?;
+            with_collection(&collection_path, writes, |col| {
+                run_cards_command(col, &collection_path, command)
+            })?;
         }
     }
 
@@ -483,8 +499,8 @@ fn backup_if(
     collection_path: &std::path::Path,
 ) -> Result<()> {
     if backup {
-        let dest = backup::backup_collection(col, collection_path)?;
-        println!("backed up to {}", dest.display());
+        let backup = backup::backup_collection(col, collection_path)?;
+        println!("backed up to {}", backup.dir.display());
     }
     Ok(())
 }
@@ -498,6 +514,20 @@ fn change_card_state(
     let changed = card_state::apply(col, &card_ids, change)?;
     println!("{}", card_state::describe(change, changed, card_ids.len()));
     Ok(())
+}
+
+/// Open the collection for one command, guarding it if the command `writes`.
+fn with_collection(
+    collection_path: &std::path::Path,
+    writes: bool,
+    run: impl FnOnce(&mut anki::collection::Collection) -> Result<()>,
+) -> Result<()> {
+    let mut col = store::open_collection(collection_path).map_err(open_error_to_anyhow)?;
+    if writes {
+        integrity::guard_writes(&mut col, run)
+    } else {
+        run(&mut col)
+    }
 }
 
 fn open_error_to_anyhow(err: store::OpenError) -> anyhow::Error {
