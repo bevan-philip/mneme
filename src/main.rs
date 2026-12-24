@@ -68,7 +68,10 @@ fn main() -> Result<()> {
                     backup.dir.display()
                 );
                 if !backup.damage.is_empty() {
-                    eprintln!("warning: the collection is damaged, and so is this backup");
+                    eprintln!(
+                        "warning: the collection is damaged, and so is this backup:\n{}",
+                        integrity::describe(&backup.damage)
+                    );
                 }
                 Ok(())
             })?;
