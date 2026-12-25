@@ -3,6 +3,7 @@ mod backup;
 mod card_info;
 mod card_state;
 mod cards;
+mod change_notetype;
 mod cli;
 mod decks;
 mod integrity;
@@ -433,6 +434,42 @@ fn run_cards_command(
             backup_if(backup, col, collection_path)?;
             let deleted = cards::delete(col, &card_ids)?;
             println!("{}", cards::describe_deletion(&deleted));
+        }
+        CardsCommand::ChangeNotetype {
+            cards,
+            to,
+            fields,
+            allow_dropped_fields,
+            allow_deleted_cards,
+            confirm,
+        } => {
+            let overrides = cards::parse_field_args(&fields)?;
+            let card_ids =
+                card_state::resolve_cards(col, &cards.card_ids, cards.search.as_deref())?;
+            if card_ids.is_empty() {
+                println!("no cards matched; nothing changed");
+                return Ok(());
+            }
+            let plan = change_notetype::plan(col, &card_ids, &to, &overrides)?;
+            print!("{}", change_notetype::describe(&plan));
+            if let Some(warning) = change_notetype::blank_warning(&plan) {
+                eprintln!("warning: {warning}");
+            }
+            let allow = change_notetype::Allow {
+                dropped_fields: allow_dropped_fields,
+                deleted_cards: allow_deleted_cards,
+            };
+            change_notetype::check(&plan, allow)?;
+            if !confirm {
+                println!(
+                    "nothing changed yet; pass --confirm to go ahead. This forces a one-way full \
+                     sync, so run `sync` first if you use AnkiWeb"
+                );
+                return Ok(());
+            }
+            backup_if(true, col, collection_path)?;
+            change_notetype::apply(col, &plan)?;
+            println!("{}", change_notetype::describe_applied(&plan));
         }
         CardsCommand::SetDue { days, cards } => {
             let card_ids =

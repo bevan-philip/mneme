@@ -31,7 +31,7 @@ fn render_notetype_list(notetypes: &[Arc<Notetype>]) -> String {
     out
 }
 
-fn notetype_by_name(col: &mut Collection, name: &str) -> Result<Arc<Notetype>> {
+pub(crate) fn notetype_by_name(col: &mut Collection, name: &str) -> Result<Arc<Notetype>> {
     col.get_notetype_by_name(name)?
         .with_context(|| format!("no such notetype: {name} (see `notetypes list`)"))
 }
@@ -387,15 +387,24 @@ pub fn delete_notetype(col: &mut Collection, id: NotetypeId) -> Result<NotetypeD
 /// The summary line printed after `delete_notetype`.
 pub fn describe_deletion(deletion: &NotetypeDeletion) -> String {
     format!(
-        "deleted notetype {} with {} note(s) ({} card(s))\n\
-         this needs a one-way full sync, which `sync` won't do: sync from Anki \
-         desktop and choose to upload, or the deletion is lost",
-        deletion.name, deletion.notes, deletion.cards
+        "deleted notetype {} with {} note(s) ({} card(s))\n{}",
+        deletion.name,
+        deletion.notes,
+        deletion.cards,
+        full_sync_notice("deletion")
+    )
+}
+
+/// What to do after a schema change, `change` being what's lost otherwise.
+pub(crate) fn full_sync_notice(change: &str) -> String {
+    format!(
+        "this needs a one-way full sync, which `sync` won't do: sync from Anki \
+         desktop and choose to upload, or the {change} is lost"
     )
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use anki::collection::CollectionBuilder;
     use anki::timestamp::TimestampMillis;
 
@@ -403,7 +412,7 @@ mod tests {
 
     /// Sets the collection's schema timestamp far into the past, so any later
     /// schema change, which rslib stamps with the current time, moves it.
-    fn backdate_schema(col: &Collection) -> TimestampMillis {
+    pub fn backdate_schema(col: &Collection) -> TimestampMillis {
         col.storage
             .db()
             .execute("update col set scm = 1", [])

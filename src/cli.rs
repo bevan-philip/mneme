@@ -97,6 +97,7 @@ impl Command {
                 | CardsCommand::Bury(_)
                 | CardsCommand::Unbury(_)
                 | CardsCommand::Delete { .. }
+                | CardsCommand::ChangeNotetype { .. }
                 | CardsCommand::SetDue { .. }
                 | CardsCommand::Forget { .. }
                 | CardsCommand::Reposition { .. }
@@ -347,6 +348,34 @@ pub enum CardsCommand {
         /// Back up the collection first, as the `backup` command does
         #[arg(long)]
         backup: bool,
+    },
+    /// Move the notes behind these cards, with every card of those notes, to
+    /// another notetype, like the browser's Change Note Type. Prints what
+    /// would change, and changes nothing without --confirm. Backs up first.
+    /// This is a schema change: the next sync must be a one-way full sync,
+    /// which `sync` won't do, so `sync` before, and sync from Anki desktop
+    /// afterwards and choose to upload
+    ChangeNotetype {
+        #[command(flatten)]
+        cards: CardSelection,
+        /// Notetype to move the notes to, as printed by `notetypes list`
+        #[arg(long)]
+        to: String,
+        /// Fill the new notetype's field NEW from the old field OLD, or leave
+        /// it empty with `NEW=`; repeatable. Other fields keep Anki's default:
+        /// the old field of the same name, else the next unused one
+        #[arg(long = "field", value_name = "NEW=OLD")]
+        fields: Vec<String>,
+        /// Go ahead even if an old field with content isn't used by any new
+        /// one, losing that content
+        #[arg(long)]
+        allow_dropped_fields: bool,
+        /// Go ahead even if cards would be deleted, losing their scheduling
+        #[arg(long)]
+        allow_deleted_cards: bool,
+        /// Make the change, instead of only printing it
+        #[arg(long)]
+        confirm: bool,
     },
     /// Make cards due in DAYS from today, like the browser's Set Due Date:
     /// new cards become review cards
