@@ -1,10 +1,21 @@
-#![expect(dead_code, reason = "stubs")]
+use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use anki::card::CardId;
 use anki::collection::Collection;
+use anki::notes::Note;
+use anki::notes::NoteId;
+use anki::notetype::ChangeNotetypeInput;
 use anki::notetype::NotetypeChangeInfo;
+use anki::notetype::NotetypeId;
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+
+use crate::backup;
+use crate::cards;
+use crate::notetypes;
 
 /// A change of notetype, worked out but not made.
 pub struct Plan {
@@ -16,10 +27,11 @@ pub struct Plan {
     cards: CardCounts,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct DroppedField {
     name: String,
     /// The notes with content in it.
-    note_ids: Vec<i64>,
+    note_ids: Vec<NoteId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,6 +43,7 @@ struct CardCounts {
 
 /// Losses the user has accepted.
 #[derive(Debug, Clone, Copy, Default)]
+#[expect(dead_code, reason = "`check` is a stub")]
 pub struct Allow {
     pub dropped_fields: bool,
     pub deleted_cards: bool,
@@ -40,17 +53,225 @@ pub struct Allow {
 /// without changing anything. `overrides` are (new field, old field) pairs
 /// replacing entries of rslib's default field map.
 pub fn plan(
-    _col: &mut Collection,
-    _cards: &[CardId],
-    _to: &str,
-    _overrides: &[(String, String)],
+    col: &mut Collection,
+    cards: &[CardId],
+    to: &str,
+    overrides: &[(String, String)],
 ) -> Result<Plan> {
-    bail!("not implemented yet")
+    let note_ids = cards::note_ids(col, cards)?;
+    let notes = note_ids
+        .iter()
+        .map(|&nid| {
+            col.storage
+                .get_note(nid)?
+                .context("card references a missing note")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let old_id = single_notetype(col, &notes)?;
+    let new = notetypes::notetype_by_name(col, to)?;
+    if new.id == old_id {
+        bail!("the selected notes already use notetype `{}`", new.name);
+    }
+
+    let mut info = col.notetype_change_info(old_id, new.id)?;
+    info.input.note_ids = note_ids;
+    override_fields(
+        &mut info.input.new_fields,
+        &info.new_field_names,
+        &info.old_field_names,
+        overrides,
+    )?;
+    let dropped = dropped_fields(&info.input.new_fields, &info.old_field_names, &notes);
+    let cards = trial(col, &info.input)?;
+    Ok(Plan {
+        info,
+        new_notetype_name: new.name.clone(),
+        dropped,
+        cards,
+    })
+}
+
+/// The one notetype `notes` use. rslib's `get_single_notetype_of_notes` has
+/// the same rule, but doesn't say which notetypes it found.
+fn single_notetype(col: &mut Collection, notes: &[Note]) -> Result<NotetypeId> {
+    let ids: BTreeSet<NotetypeId> = notes.iter().map(|note| note.notetype_id).collect();
+    if ids.len() > 1 {
+        let mut names = Vec::new();
+        for &id in &ids {
+            let notetype = col
+                .get_notetype(id)?
+                .context("note references a missing notetype")?;
+            names.push(format!("`{}`", notetype.name));
+        }
+        names.sort();
+        bail!(
+            "the selected notes use more than one notetype ({}); change one at a time, e.g. by \
+             adding `note:NAME` to the search",
+            names.join(", ")
+        );
+    }
+    ids.into_iter().next().context("no notes selected")
+}
+
+/// Replace entries of `map`, which holds the index of an old field for each
+/// new one. As in desktop's dialog, the other entries stay as they are, and
+/// an old field can fill several new ones.
+fn override_fields(
+    map: &mut [Option<usize>],
+    new_names: &[String],
+    old_names: &[String],
+    overrides: &[(String, String)],
+) -> Result<()> {
+    let position = |names: &[String], name: &str, which: &str| {
+        names.iter().position(|n| n == name).with_context(|| {
+            format!("the {which} notetype has no field `{name}` (it has {names:?})")
+        })
+    };
+    let mut seen = HashSet::new();
+    for (new, old) in overrides {
+        let new_idx = position(new_names, new, "new")?;
+        if !seen.insert(new_idx) {
+            bail!("more than one --field for `{new}`");
+        }
+        map[new_idx] = if old.is_empty() {
+            None
+        } else {
+            Some(position(old_names, old, "old")?)
+        };
+    }
+    Ok(())
+}
+
+fn dropped_fields(
+    map: &[Option<usize>],
+    old_names: &[String],
+    notes: &[Note],
+) -> Vec<DroppedField> {
+    unused(map, old_names)
+        .map(|(idx, name)| DroppedField {
+            name: name.to_string(),
+            note_ids: notes
+                .iter()
+                .filter(|note| {
+                    let content = note.fields().get(idx);
+                    content.is_some_and(|text| !text.trim().is_empty())
+                })
+                .map(|note| note.id)
+                .collect(),
+        })
+        .collect()
+}
+
+/// The old fields or templates that `map` doesn't use, with their indexes.
+fn unused<'a>(
+    map: &'a [Option<usize>],
+    old_names: &'a [String],
+) -> impl Iterator<Item = (usize, &'a str)> {
+    old_names
+        .iter()
+        .map(String::as_str)
+        .enumerate()
+        .filter(|(idx, _)| !map.contains(&Some(*idx)))
+}
+
+/// What the change does to the notes' cards, found by making it on a
+/// throwaway copy of the collection: which cards rslib deletes and generates
+/// depends on both notetypes' kinds, the templates and the notes' content.
+fn trial(col: &Collection, input: &ChangeNotetypeInput) -> Result<CardCounts> {
+    let dir = tempfile::tempdir()?;
+    let mut copy =
+        backup::snapshot(col, dir.path()).context("failed to copy the collection for a trial")?;
+    let before = card_ids(&copy, &input.note_ids)?;
+    change(&mut copy, input)?;
+    let after = card_ids(&copy, &input.note_ids)?;
+    Ok(CardCounts {
+        kept: before.intersection(&after).count(),
+        added: after.difference(&before).count(),
+        deleted: before.difference(&after).count(),
+    })
+}
+
+fn card_ids(col: &Collection, note_ids: &[NoteId]) -> Result<HashSet<CardId>> {
+    let mut ids = HashSet::new();
+    for &nid in note_ids {
+        ids.extend(col.storage.all_cards_of_note(nid)?.iter().map(|c| c.id()));
+    }
+    Ok(ids)
+}
+
+/// Desktop's Change Note Type. rslib refuses `input` if the schema has
+/// changed since it was made.
+fn change(col: &mut Collection, input: &ChangeNotetypeInput) -> Result<()> {
+    col.change_notetype_of_notes(ChangeNotetypeInput {
+        current_schema: input.current_schema,
+        note_ids: input.note_ids.clone(),
+        old_notetype_name: input.old_notetype_name.clone(),
+        old_notetype_id: input.old_notetype_id,
+        new_notetype_id: input.new_notetype_id,
+        new_fields: input.new_fields.clone(),
+        new_templates: input.new_templates.clone(),
+    })?;
+    Ok(())
 }
 
 /// The preview of a plan.
-pub fn describe(_plan: &Plan) -> String {
-    String::new()
+pub fn describe(plan: &Plan) -> String {
+    let info = &plan.info;
+    let mut out = String::new();
+    writeln!(
+        out,
+        "{} note(s) from `{}` to `{}`",
+        info.input.note_ids.len(),
+        info.old_notetype_name,
+        plan.new_notetype_name
+    )
+    .unwrap();
+
+    out.push_str("fields (new <- old):\n");
+    push_map(
+        &mut out,
+        &info.input.new_fields,
+        &info.new_field_names,
+        &info.old_field_names,
+    );
+    for field in &plan.dropped {
+        let content = match field.note_ids.len() {
+            0 => "empty in every note".to_string(),
+            n => format!("has content in {n} note(s)"),
+        };
+        writeln!(out, "  dropped: {} ({content})", field.name).unwrap();
+    }
+
+    match &info.input.new_templates {
+        Some(map) => {
+            out.push_str("templates (new <- old):\n");
+            push_map(
+                &mut out,
+                map,
+                &info.new_template_names,
+                &info.old_template_names,
+            );
+            for (_, name) in unused(map, &info.old_template_names) {
+                writeln!(out, "  dropped: {name}").unwrap();
+            }
+        }
+        None => out.push_str("templates: not mapped for cloze; cards keep their number\n"),
+    }
+
+    let CardCounts {
+        kept,
+        added,
+        deleted,
+    } = plan.cards;
+    writeln!(out, "cards: {kept} kept, {added} added, {deleted} deleted").unwrap();
+    out
+}
+
+fn push_map(out: &mut String, map: &[Option<usize>], new_names: &[String], old_names: &[String]) {
+    for (new, old) in new_names.iter().zip(map) {
+        let old = old.map_or("(nothing)", |idx| &old_names[idx]);
+        writeln!(out, "  {new} <- {old}").unwrap();
+    }
 }
 
 /// Refuse a plan that loses something not in `allow`.
@@ -67,4 +288,172 @@ pub fn apply(_col: &mut Collection, _plan: &Plan) -> Result<()> {
 /// The summary printed after `apply`.
 pub fn describe_applied(_plan: &Plan) -> String {
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use anki::collection::CollectionBuilder;
+    use anki::search::SortMode;
+
+    use super::*;
+
+    const REVERSED: &str = "Basic (and reversed card)";
+
+    /// A clone of notetype `from` with other field names.
+    fn clone_with_fields(col: &mut Collection, from: &str, name: &str, fields: &[&str]) {
+        notetypes::add_notetype(col, name, from, None).unwrap();
+        let mut notetype = (*notetypes::notetype_by_name(col, name).unwrap()).clone();
+        for (field, name) in notetype.fields.iter_mut().zip(fields) {
+            field.name = name.to_string();
+        }
+        col.update_notetype(&mut notetype, false).unwrap();
+    }
+
+    fn add(col: &mut Collection, notetype: &str, values: [&str; 2]) -> NoteId {
+        let names = notetypes::notetype_by_name(col, notetype).unwrap();
+        let fields: Vec<_> = names
+            .fields
+            .iter()
+            .map(|f| f.name.clone())
+            .zip(values.map(String::from))
+            .collect();
+        let tags = ["tag".to_string()];
+        let added = cards::add(col, notetype, "Default", &fields, &tags, Default::default());
+        NoteId(added.unwrap().note_id)
+    }
+
+    fn all_cards(col: &mut Collection) -> Vec<CardId> {
+        col.search_cards("", SortMode::NoOrder).unwrap()
+    }
+
+    fn plan_all(col: &mut Collection, to: &str, overrides: &[(&str, &str)]) -> Result<Plan> {
+        let cards = all_cards(col);
+        let overrides: Vec<_> = overrides
+            .iter()
+            .map(|(new, old)| (new.to_string(), old.to_string()))
+            .collect();
+        plan(col, &cards, to, &overrides)
+    }
+
+    fn error<T>(result: Result<T>) -> String {
+        format!("{:#}", result.err().expect("should be refused"))
+    }
+
+    fn counts(kept: usize, added: usize, deleted: usize) -> CardCounts {
+        CardCounts {
+            kept,
+            added,
+            deleted,
+        }
+    }
+
+    #[test]
+    fn previews_the_default_maps() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        clone_with_fields(&mut col, REVERSED, "Old", &["Extra", "Front"]);
+        let nid = add(&mut col, "Old", ["e", "f"]);
+        add(&mut col, "Old", ["e", ""]);
+
+        // `Front` matches by name; `Extra` only fills the gap.
+        let plan = plan_all(&mut col, "Basic", &[]).unwrap();
+        assert_eq!(
+            describe(&plan),
+            "2 note(s) from `Old` to `Basic`\n\
+             fields (new <- old):\n  Front <- Front\n  Back <- Extra\n\
+             templates (new <- old):\n  Card 1 <- Card 1\n  dropped: Card 2\n\
+             cards: 2 kept, 0 added, 1 deleted\n"
+        );
+
+        let plan = plan_all(&mut col, "Basic", &[("Back", "")]).unwrap();
+        let extra = &plan.dropped[0];
+        assert_eq!((extra.name.as_str(), extra.note_ids.len()), ("Extra", 2));
+        assert!(
+            describe(&plan)
+                .contains("  Back <- (nothing)\n  dropped: Extra (has content in 2 note(s))\n")
+        );
+
+        let plan = plan_all(&mut col, "Basic", &[("Front", "Extra")]).unwrap();
+        assert_eq!(plan.info.input.new_fields, [Some(0), Some(0)]);
+        assert_eq!(plan.dropped[0].note_ids, [nid]);
+    }
+
+    #[test]
+    fn counts_the_cards_rslib_would_add_and_delete() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        add(&mut col, "Basic", ["f", "b"]);
+        // The reversed card needs a back.
+        add(&mut col, "Basic", ["g", ""]);
+        let plan = plan_all(&mut col, REVERSED, &[]).unwrap();
+        assert_eq!(plan.cards, counts(2, 1, 0));
+
+        let mut col = CollectionBuilder::default().build().unwrap();
+        add(&mut col, "Cloze", ["{{c1::a}} {{c2::b}} {{c3::c}}", ""]);
+        let plan = plan_all(&mut col, REVERSED, &[]).unwrap();
+        assert_eq!(plan.cards, counts(2, 0, 1));
+        assert!(describe(&plan).contains("templates: not mapped for cloze"));
+    }
+
+    #[test]
+    fn plans_for_every_note_and_card_behind_the_selection() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        clone_with_fields(&mut col, REVERSED, "New", &["Front", "Back"]);
+        let nid = add(&mut col, REVERSED, ["f", "b"]);
+        add(&mut col, REVERSED, ["g", "b"]);
+        let card = col.storage.all_cards_of_note(nid).unwrap()[1].id();
+
+        let plan = plan(&mut col, &[card], "New", &[]).unwrap();
+        assert_eq!(plan.info.input.note_ids, [nid]);
+        assert_eq!(plan.cards, counts(2, 0, 0));
+    }
+
+    #[test]
+    fn refuses_a_mixed_selection_or_an_unusable_target() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        add(&mut col, "Basic", ["f", "b"]);
+        assert!(error(plan_all(&mut col, "Basic", &[])).contains("already use"));
+        assert!(error(plan_all(&mut col, "Basik", &[])).contains("no such notetype"));
+
+        add(&mut col, REVERSED, ["f", "b"]);
+        let err = error(plan_all(&mut col, "Cloze", &[]));
+        assert!(
+            err.contains("more than one notetype (`Basic (and reversed card)`, `Basic`)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn refuses_unknown_or_repeated_field_overrides() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        add(&mut col, "Basic", ["f", "b"]);
+        for (overrides, expected) in [
+            (
+                &[("Front", "Back")][..],
+                "new notetype has no field `Front`",
+            ),
+            (&[("Text", "Text")], "old notetype has no field `Text`"),
+            (
+                &[("Text", "Front"), ("Text", "Back")],
+                "more than one --field",
+            ),
+        ] {
+            let err = error(plan_all(&mut col, "Cloze", overrides));
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn planning_leaves_the_collection_unchanged() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        clone_with_fields(&mut col, REVERSED, "Old", &["Q", "A"]);
+        add(&mut col, "Old", ["q", "a"]);
+        let cards = all_cards(&mut col);
+        let rows_written = |col: &Collection| -> i64 {
+            let db = col.storage.db();
+            db.query_row("select total_changes()", [], |row| row.get(0))
+                .unwrap()
+        };
+        let before = rows_written(&col);
+        plan(&mut col, &cards, "Basic", &[]).unwrap();
+        assert_eq!(rows_written(&col), before);
+    }
 }
