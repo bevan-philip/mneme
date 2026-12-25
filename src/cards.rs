@@ -5,6 +5,7 @@ use anki::collection::Collection;
 use anki::decks::DeckId;
 use anki::decks::DeckKind;
 use anki::notes::Note;
+use anki::notes::NoteId;
 use anki::notetype::Notetype;
 use anki::search::SearchNode;
 use anki::search::SortMode;
@@ -548,10 +549,8 @@ pub struct Deletion {
     pub cards: usize,
 }
 
-/// Delete the notes behind `cards`, with all of those notes' cards: a card
-/// is generated from its note, so this is what Anki's browser does too
-/// (`remove_notes` on the selected cards' notes).
-pub fn delete(col: &mut Collection, cards: &[CardId]) -> Result<Deletion> {
+/// The notes behind `cards`, each once, sorted by id.
+pub(crate) fn note_ids(col: &Collection, cards: &[CardId]) -> Result<Vec<NoteId>> {
     let mut note_ids = Vec::new();
     for &cid in cards {
         let card = col
@@ -562,6 +561,14 @@ pub fn delete(col: &mut Collection, cards: &[CardId]) -> Result<Deletion> {
     }
     note_ids.sort();
     note_ids.dedup();
+    Ok(note_ids)
+}
+
+/// Delete the notes behind `cards`, with all of those notes' cards: a card
+/// is generated from its note, so this is what Anki's browser does too
+/// (`remove_notes` on the selected cards' notes).
+pub fn delete(col: &mut Collection, cards: &[CardId]) -> Result<Deletion> {
+    let note_ids = note_ids(col, cards)?;
     let cards = col.remove_notes(&note_ids)?.output;
     Ok(Deletion {
         notes: note_ids.len(),

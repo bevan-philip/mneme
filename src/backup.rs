@@ -65,7 +65,7 @@ pub fn backup_collection(col: &Collection, collection_path: &Path) -> Result<Bac
 /// and write the same file while we're still using it. That corrupts it.
 /// https://sqlite.org/howtocorrupt.html (section 2.2)
 /// https://github.com/ankitects/anki/blob/90581f54fce86ecf869154df404fcfe4fda46e4c/rslib/src/collection/backup.rs#L41-L42
-fn snapshot(col: &Collection, dir: &Path) -> Result<Collection> {
+pub(crate) fn snapshot(col: &Collection, dir: &Path) -> Result<Collection> {
     let path = dir.join("collection.anki2");
     let mut copy = Connection::open(&path)?;
     let step = rusqlite::backup::Backup::new(col.storage.db(), &mut copy)?.step(-1)?;
