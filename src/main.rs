@@ -452,6 +452,9 @@ fn run_cards_command(
             }
             let plan = change_notetype::plan(col, &card_ids, &to, &overrides)?;
             print!("{}", change_notetype::describe(&plan));
+            if let Some(warning) = change_notetype::blank_warning(&plan) {
+                eprintln!("warning: {warning}");
+            }
             let allow = change_notetype::Allow {
                 dropped_fields: allow_dropped_fields,
                 deleted_cards: allow_deleted_cards,

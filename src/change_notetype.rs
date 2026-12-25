@@ -3,12 +3,15 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use anki::card::CardId;
+use anki::cloze::cloze_number_in_fields;
 use anki::collection::Collection;
 use anki::notes::Note;
 use anki::notes::NoteId;
 use anki::notetype::ChangeNotetypeInput;
 use anki::notetype::NotetypeChangeInfo;
 use anki::notetype::NotetypeId;
+use anki::notetype::NotetypeKind;
+use anki::services::NotetypesService;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
@@ -25,6 +28,8 @@ pub struct Plan {
     /// Old fields no new field takes its content from.
     dropped: Vec<DroppedField>,
     cards: CardCounts,
+    /// The note of each card whose front the change would turn blank.
+    blank: Vec<NoteId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,12 +86,13 @@ pub fn plan(
         overrides,
     )?;
     let dropped = dropped_fields(&info.input.new_fields, &info.old_field_names, &notes);
-    let cards = trial(col, &info.input)?;
+    let (cards, blank) = trial(col, &info.input)?;
     Ok(Plan {
         info,
         new_notetype_name: new.name.clone(),
         dropped,
         cards,
+        blank,
     })
 }
 
@@ -173,21 +179,63 @@ fn unused<'a>(
         .filter(|(idx, _)| !map.contains(&Some(*idx)))
 }
 
-/// What the change does to the notes' cards, found by making it on a
-/// throwaway copy of the collection: which cards rslib deletes and generates
-/// depends on both notetypes' kinds, the templates and the notes' content.
-fn trial(col: &Collection, input: &ChangeNotetypeInput) -> Result<CardCounts> {
+/// What the change does to the notes' cards, and the note of each card it
+/// turns blank, found by making it on a throwaway copy of the collection:
+/// which cards rslib deletes and generates depends on both notetypes' kinds,
+/// the templates and the notes' content.
+fn trial(col: &Collection, input: &ChangeNotetypeInput) -> Result<(CardCounts, Vec<NoteId>)> {
     let dir = tempfile::tempdir()?;
     let mut copy =
         backup::snapshot(col, dir.path()).context("failed to copy the collection for a trial")?;
     let before = card_ids(&copy, &input.note_ids)?;
+    let blank_before = blank_cards(&mut copy, &input.note_ids)?;
     change(&mut copy, input)?;
     let after = card_ids(&copy, &input.note_ids)?;
-    Ok(CardCounts {
+    let blank = blank_cards(&mut copy, &input.note_ids)?;
+    let counts = CardCounts {
         kept: before.intersection(&after).count(),
         added: after.difference(&before).count(),
         deleted: before.difference(&after).count(),
-    })
+    };
+    let turned_blank = blank.difference(&blank_before).map(|&(nid, _)| nid);
+    Ok((counts, turned_blank.collect()))
+}
+
+/// The cards with nothing to show on the front. rslib renders those as
+/// `is_empty`, except a cloze card whose deletion is in a field the template
+/// doesn't use as a cloze: it accepts the number from any field. A card that
+/// can't be rendered isn't counted, as this is only for a warning, which
+/// mustn't stop notes being moved off a broken notetype.
+fn blank_cards(col: &mut Collection, note_ids: &[NoteId]) -> Result<BTreeSet<(NoteId, CardId)>> {
+    let mut blank = BTreeSet::new();
+    for &nid in note_ids {
+        let note = col
+            .storage
+            .get_note(nid)?
+            .context("note disappeared during the trial")?;
+        let notetype = col
+            .get_notetype(note.notetype_id)?
+            .context("note references a missing notetype")?;
+        let clozes = if notetype.config.kind() == NotetypeKind::Cloze {
+            let fields = NotetypesService::get_cloze_field_ords(col, notetype.id.into())?.ords;
+            let texts = fields.iter().filter_map(|&f| note.fields().get(f as usize));
+            Some(cloze_number_in_fields(texts))
+        } else {
+            None
+        };
+        for card in col.storage.all_cards_of_note(nid)? {
+            let misplaced = clozes
+                .as_ref()
+                .is_some_and(|numbers| !numbers.contains(&(card.template_idx() + 1)));
+            let empty = col
+                .render_existing_card(card.id(), false, false)
+                .is_ok_and(|rendered| rendered.is_empty);
+            if misplaced || empty {
+                blank.insert((nid, card.id()));
+            }
+        }
+    }
+    Ok(blank)
 }
 
 fn card_ids(col: &Collection, note_ids: &[NoteId]) -> Result<HashSet<CardId>> {
@@ -271,6 +319,17 @@ fn push_map(out: &mut String, map: &[Option<usize>], new_names: &[String], old_n
         let old = old.map_or("(nothing)", |idx| &old_names[idx]);
         writeln!(out, "  {new} <- {old}").unwrap();
     }
+}
+
+/// A warning about cards a plan would turn blank, if any. Nothing is lost, so
+/// `check` lets it through, but the field map is probably wrong.
+pub fn blank_warning(plan: &Plan) -> Option<String> {
+    let example = plan.blank.first()?;
+    Some(format!(
+        "{} card(s) would have a blank front, e.g. of note {example}: check that the fields map \
+         as you want",
+        plan.blank.len()
+    ))
 }
 
 /// Refuse a plan that loses something not in `allow`.
@@ -450,6 +509,59 @@ mod tests {
         let plan = plan_all(&mut col, "Basic", &[("Back", "")]).unwrap();
         assert_eq!(plan.dropped.len(), 1);
         check(&plan, Allow::default()).unwrap();
+    }
+
+    #[test]
+    fn warns_about_cards_that_turn_blank() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        clone_with_fields(&mut col, "Cloze", "Old", &["Notes", "Sentence"]);
+        // The same template, but with the deletions in its second field.
+        let mut old = (*notetypes::notetype_by_name(&mut col, "Old").unwrap()).clone();
+        old.templates[0].config.q_format = "{{cloze:Sentence}}".into();
+        old.templates[0].config.a_format = "{{cloze:Sentence}}<br>{{Notes}}".into();
+        col.update_notetype(&mut old, false).unwrap();
+        let nid = add(&mut col, "Old", ["n", "{{c1::a}} {{c2::b}}"]);
+
+        let wrong = plan_all(&mut col, "Cloze", &[]).unwrap();
+        assert_eq!(wrong.blank, [nid, nid]);
+        assert!(blank_warning(&wrong).unwrap().contains(&nid.to_string()));
+        let swapped = [("Text", "Sentence"), ("Back Extra", "Notes")];
+        let right = plan_all(&mut col, "Cloze", &swapped).unwrap();
+        assert!(blank_warning(&right).is_none());
+
+        let mut col = CollectionBuilder::default().build().unwrap();
+        let nid = add(&mut col, "Basic", ["f", ""]);
+        assert_eq!(plan_all(&mut col, "Cloze", &[]).unwrap().blank, [nid]);
+        let emptied = plan_all(&mut col, REVERSED, &[("Front", "Back")]).unwrap();
+        assert_eq!(emptied.blank, [nid]);
+    }
+
+    #[test]
+    fn does_not_warn_about_cards_that_were_already_blank() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        clone_with_fields(&mut col, REVERSED, "New", &["Front", "Back"]);
+        let nid = add(&mut col, REVERSED, ["f", "b"]);
+        let mut note = col.storage.get_note(nid).unwrap().unwrap();
+        note.set_field(1, "").unwrap();
+        col.update_note(&mut note).unwrap();
+        assert_eq!(blank_cards(&mut col, &[nid]).unwrap().len(), 1);
+        assert!(plan_all(&mut col, "New", &[]).unwrap().blank.is_empty());
+    }
+
+    #[test]
+    fn moves_notes_off_a_notetype_with_a_broken_template() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        clone_with_fields(&mut col, "Basic", "Old", &["Front", "Back"]);
+        let nid = add(&mut col, "Old", ["f", "b"]);
+        let mut old = (*notetypes::notetype_by_name(&mut col, "Old").unwrap()).clone();
+        old.templates[0].config.q_format = "{{Missing}}".into();
+        col.update_notetype(&mut old, true).unwrap();
+        let card = all_cards(&mut col)[0];
+        assert!(col.render_existing_card(card, false, false).is_err());
+
+        let plan = plan_all(&mut col, "Basic", &[]).unwrap();
+        apply(&mut col, &plan).unwrap();
+        assert_eq!(fields(&col, nid), ["f", "b"]);
     }
 
     #[test]
