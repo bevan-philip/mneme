@@ -43,7 +43,6 @@ struct CardCounts {
 
 /// Losses the user has accepted.
 #[derive(Debug, Clone, Copy, Default)]
-#[expect(dead_code, reason = "`check` is a stub")]
 pub struct Allow {
     pub dropped_fields: bool,
     pub deleted_cards: bool,
@@ -275,8 +274,30 @@ fn push_map(out: &mut String, map: &[Option<usize>], new_names: &[String], old_n
 }
 
 /// Refuse a plan that loses something not in `allow`.
-pub fn check(_plan: &Plan, _allow: Allow) -> Result<()> {
-    bail!("not implemented yet")
+pub fn check(plan: &Plan, allow: Allow) -> Result<()> {
+    let mut problems = Vec::new();
+    if !allow.dropped_fields {
+        for field in &plan.dropped {
+            if let Some(example) = field.note_ids.first() {
+                problems.push(format!(
+                    "the content of `{}` would be lost in {} note(s), e.g. {example}: map it to a \
+                     new field with --field NEW=OLD, or pass --allow-dropped-fields",
+                    field.name,
+                    field.note_ids.len()
+                ));
+            }
+        }
+    }
+    if !allow.deleted_cards && plan.cards.deleted > 0 {
+        problems.push(format!(
+            "{} card(s) would be deleted: pass --allow-deleted-cards to accept that",
+            plan.cards.deleted
+        ));
+    }
+    if !problems.is_empty() {
+        bail!("nothing was changed:\n  {}", problems.join("\n  "));
+    }
+    Ok(())
 }
 
 /// Make the change. This marks the schema modified, so the next sync has to
@@ -391,6 +412,36 @@ mod tests {
         let plan = plan_all(&mut col, REVERSED, &[]).unwrap();
         assert_eq!(plan.cards, counts(2, 0, 1));
         assert!(describe(&plan).contains("templates: not mapped for cloze"));
+    }
+
+    #[test]
+    fn refuses_to_lose_content_or_cards_unless_allowed() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        clone_with_fields(&mut col, REVERSED, "Old", &["Front", "Extra"]);
+        let nid = add(&mut col, "Old", ["f", "e"]);
+        let allow = |dropped_fields, deleted_cards| Allow {
+            dropped_fields,
+            deleted_cards,
+        };
+
+        let both = plan_all(&mut col, "Basic", &[("Back", "")]).unwrap();
+        let err = error(check(&both, allow(false, false)));
+        let lost = format!("`Extra` would be lost in 1 note(s), e.g. {nid}");
+        assert!(err.contains(&lost), "{err}");
+        assert!(err.contains("1 card(s) would be deleted"), "{err}");
+        assert!(!error(check(&both, allow(true, false))).contains("lost"));
+        assert!(!error(check(&both, allow(false, true))).contains("deleted"));
+        check(&both, allow(true, true)).unwrap();
+    }
+
+    #[test]
+    fn dropping_an_empty_field_or_an_unused_template_loses_nothing() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        clone_with_fields(&mut col, REVERSED, "Old", &["Front", "Extra"]);
+        add(&mut col, "Old", ["f", ""]);
+        let plan = plan_all(&mut col, "Basic", &[("Back", "")]).unwrap();
+        assert_eq!(plan.dropped.len(), 1);
+        check(&plan, Allow::default()).unwrap();
     }
 
     #[test]
