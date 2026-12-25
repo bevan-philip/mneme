@@ -302,13 +302,18 @@ pub fn check(plan: &Plan, allow: Allow) -> Result<()> {
 
 /// Make the change. This marks the schema modified, so the next sync has to
 /// be a one-way full sync.
-pub fn apply(_col: &mut Collection, _plan: &Plan) -> Result<()> {
-    bail!("not implemented yet")
+pub fn apply(col: &mut Collection, plan: &Plan) -> Result<()> {
+    change(col, &plan.info.input)
 }
 
 /// The summary printed after `apply`.
-pub fn describe_applied(_plan: &Plan) -> String {
-    String::new()
+pub fn describe_applied(plan: &Plan) -> String {
+    format!(
+        "moved {} note(s) to `{}`\n{}",
+        plan.info.input.note_ids.len(),
+        plan.new_notetype_name,
+        notetypes::full_sync_notice("change")
+    )
 }
 
 #[cfg(test)]
@@ -317,6 +322,9 @@ mod tests {
     use anki::search::SortMode;
 
     use super::*;
+    use crate::card_state;
+    use crate::notetypes::tests::backdate_schema;
+    use crate::scheduling;
 
     const REVERSED: &str = "Basic (and reversed card)";
 
@@ -506,5 +514,122 @@ mod tests {
         let before = rows_written(&col);
         plan(&mut col, &cards, "Basic", &[]).unwrap();
         assert_eq!(rows_written(&col), before);
+    }
+
+    /// Every row `sql` returns, as text.
+    fn rows(col: &Collection, sql: &str) -> Vec<String> {
+        let mut statement = col.storage.db().prepare(sql).unwrap();
+        let columns = statement.column_count();
+        let rows = statement.query_map([], |row| {
+            let values = (0..columns).map(|i| Ok(format!("{:?}", row.get_ref(i)?)));
+            Ok(values.collect::<rusqlite::Result<Vec<_>>>()?.join(" "))
+        });
+        rows.unwrap().map(Result::unwrap).collect()
+    }
+
+    fn fields(col: &Collection, nid: NoteId) -> Vec<String> {
+        col.storage.get_note(nid).unwrap().unwrap().fields().clone()
+    }
+
+    #[test]
+    fn keeps_everything_but_the_notetype_and_card_order() {
+        // `sync_meta` needs a collection on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let mut col = CollectionBuilder::new(dir.path().join("collection.anki2"))
+            .build()
+            .unwrap();
+        clone_with_fields(&mut col, REVERSED, "New", &["Q", "A"]);
+        // Swapped names make rslib renumber the cards.
+        let mut new = (*notetypes::notetype_by_name(&mut col, "New").unwrap()).clone();
+        new.templates[0].name = "Card 2".into();
+        new.templates[1].name = "Card 1".into();
+        col.update_notetype(&mut new, false).unwrap();
+
+        let nid = add(&mut col, REVERSED, ["f", "b"]);
+        let other = add(&mut col, REVERSED, ["g", "b"]);
+        let cards: Vec<CardId> = card_ids(&col, &[nid]).unwrap().into_iter().collect();
+        let deck = col.get_or_create_normal_deck("Spanish").unwrap().id;
+        col.set_deck(&cards, deck).unwrap();
+        scheduling::set_due(&mut col, &cards[..1], "5!").unwrap();
+        card_state::apply(&mut col, &cards[1..], card_state::StateChange::Suspend).unwrap();
+        card_state::apply(&mut col, &cards, card_state::StateChange::Flag(3)).unwrap();
+
+        let kept = "select id, nid, did, type, queue, due, ivl, factor, reps, lapses, left, odue, \
+                    odid, flags, data from cards order by id";
+        let orders = "select ord from cards order by id";
+        let state = |col: &Collection| {
+            [
+                kept,
+                "select * from revlog order by id",
+                "select id, guid, tags, flds from notes order by id",
+            ]
+            .map(|sql| rows(col, sql))
+        };
+        let before = state(&col);
+        assert_eq!(before[1].len(), 1);
+        assert_eq!(
+            rows(&col, orders),
+            ["Integer(0)", "Integer(1)", "Integer(0)", "Integer(1)"]
+        );
+        let schema = backdate_schema(&col);
+
+        let plan = plan(&mut col, &cards, "New", &[]).unwrap();
+        assert_eq!(col.sync_meta().unwrap().schema, schema);
+        check(&plan, Allow::default()).unwrap();
+        apply(&mut col, &plan).unwrap();
+
+        assert_eq!(state(&col), before);
+        assert_eq!(
+            rows(&col, orders),
+            ["Integer(1)", "Integer(0)", "Integer(0)", "Integer(1)"]
+        );
+        let notetype = |nid| col.storage.get_note(nid).unwrap().unwrap().notetype_id;
+        assert_eq!(notetype(nid), new.id);
+        assert_ne!(notetype(other), new.id);
+        assert_ne!(col.sync_meta().unwrap().schema, schema);
+    }
+
+    #[test]
+    fn moves_content_by_the_default_or_overridden_map() {
+        for (overrides, expected) in [
+            (&[][..], ["f", "e"]),
+            (&[("Front", "Extra"), ("Back", "Front")], ["e", "f"]),
+        ] {
+            let mut col = CollectionBuilder::default().build().unwrap();
+            clone_with_fields(&mut col, "Basic", "Old", &["Extra", "Front"]);
+            let nid = add(&mut col, "Old", ["e", "f"]);
+            let plan = plan_all(&mut col, "Basic", overrides).unwrap();
+            apply(&mut col, &plan).unwrap();
+            assert_eq!(fields(&col, nid), expected);
+        }
+    }
+
+    #[test]
+    fn cloze_cards_survive_a_move_to_another_cloze_notetype() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        clone_with_fields(&mut col, "Cloze", "Old", &["Sentence", "Notes"]);
+        let nid = add(&mut col, "Old", ["{{c1::a}} {{c3::b}}", "n"]);
+        let cards = "select id, ord, due from cards order by id";
+        let before = rows(&col, cards);
+        assert_eq!(before.len(), 2);
+
+        let plan = plan_all(&mut col, "Cloze", &[]).unwrap();
+        assert_eq!(plan.cards, counts(2, 0, 0));
+        apply(&mut col, &plan).unwrap();
+        assert_eq!(rows(&col, cards), before);
+        assert_eq!(fields(&col, nid), ["{{c1::a}} {{c3::b}}", "n"]);
+    }
+
+    #[test]
+    fn makes_the_card_changes_it_planned() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        let nid = add(&mut col, "Cloze", ["{{c1::a}} {{c3::b}}", "extra"]);
+        let before = card_ids(&col, &[nid]).unwrap();
+        // Card 3 has no template to go to, and Card 2 is generated.
+        let plan = plan_all(&mut col, REVERSED, &[]).unwrap();
+        assert_eq!(plan.cards, counts(1, 1, 1));
+        apply(&mut col, &plan).unwrap();
+        let after = card_ids(&col, &[nid]).unwrap();
+        assert_eq!((after.len(), after.intersection(&before).count()), (2, 1));
     }
 }

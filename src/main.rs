@@ -458,7 +458,10 @@ fn run_cards_command(
             };
             change_notetype::check(&plan, allow)?;
             if !confirm {
-                println!("nothing changed yet; pass --confirm to go ahead");
+                println!(
+                    "nothing changed yet; pass --confirm to go ahead. This forces a one-way full \
+                     sync, so run `sync` first if you use AnkiWeb"
+                );
                 return Ok(());
             }
             backup_if(true, col, collection_path)?;
