@@ -174,7 +174,7 @@ pub fn sync(
                     .with_context(|| format!("note {n}: no such note: {id}"))?;
                 if original.notetype_id != notetype.id {
                     bail!(
-                        "note {n}: note {id} is not a `{}` note (changing a note's notetype isn't supported)",
+                        "note {n}: note {id} is not a `{}` note (use `cards change-notetype` to move it to another notetype)",
                         notetype.name
                     );
                 }
@@ -546,10 +546,7 @@ mod tests {
         );
         let notes = parse_sync_file(&retyped).unwrap();
         let err = sync(&mut col, &notes, false, Default::default()).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("changing a note's notetype isn't supported")
-        );
+        assert!(err.to_string().contains("cards change-notetype"));
     }
 
     #[test]
