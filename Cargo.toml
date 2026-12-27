@@ -2,6 +2,7 @@
 name = "mneme-anki"
 version = "0.1.0"
 edition = "2024"
+license = "AGPL-3.0-or-later"
 
 [dependencies]
 anki = { git = "https://github.com/ankitects/anki.git", rev = "90581f54fce86ecf869154df404fcfe4fda46e4c", version = "0.0.0", features = ["rustls"] }
