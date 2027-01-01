@@ -1,5 +1,6 @@
 mod ankiweb;
 mod backup;
+mod browser;
 mod capture;
 mod card_info;
 mod card_state;

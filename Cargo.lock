@@ -1747,6 +1747,7 @@ dependencies = [
  "anki",
  "anki_proto",
  "anyhow",
+ "base64",
  "clap",
  "dirs",
  "encoding_rs_io",
@@ -1761,6 +1762,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "winapi-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

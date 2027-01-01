@@ -5,6 +5,7 @@ use anki::collection::Collection;
 use anyhow::Context;
 use anyhow::Result;
 
+use crate::capture::RenderedTheme;
 use crate::cli::RenderArgs;
 use crate::render;
 use crate::vendor;
@@ -45,6 +46,7 @@ pub fn run(live: &mut Collection, collection_path: &Path, args: &RenderArgs) -> 
         std::slice::from_ref(&args.night_mode)
     };
     let mut math_written = false;
+    let mut rendered_themes = vec![];
     for &night_mode in themes {
         let theme = if night_mode { "night" } else { "light" };
         let output_dir = if args.both_themes {
@@ -79,9 +81,14 @@ pub fn run(live: &mut Collection, collection_path: &Path, args: &RenderArgs) -> 
             println!("wrote {}", mathjax_dir.display());
             math_written = true;
         }
-        if args.screenshots || args.contact_sheet {
-            crate::capture::write_pngs(&output_dir, theme, &rendered, args)?;
-        }
+        rendered_themes.push(RenderedTheme {
+            dir: output_dir,
+            name: theme,
+            cards: rendered,
+        });
+    }
+    if args.screenshots || args.contact_sheet {
+        crate::capture::write_pngs(&rendered_themes, args)?;
     }
     Ok(())
 }
