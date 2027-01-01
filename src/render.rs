@@ -438,10 +438,24 @@ mod tests {
 
     use super::*;
 
+    const FILE_ROOT: &str = if cfg!(windows) {
+        "file:///C:/"
+    } else {
+        "file:///"
+    };
+
     fn options() -> PageOptions<'static> {
         PageOptions {
-            media_dir: Path::new("/m"),
-            mathjax_dir: Path::new("/out/mathjax"),
+            media_dir: Path::new(if cfg!(windows) {
+                "C:/media dir"
+            } else {
+                "/media dir"
+            }),
+            mathjax_dir: Path::new(if cfg!(windows) {
+                "C:/out/mathjax"
+            } else {
+                "/out/mathjax"
+            }),
             night_mode: false,
         }
     }
@@ -477,12 +491,7 @@ mod tests {
             "hola",
             "<b>hello</b>",
         );
-        let options = PageOptions {
-            media_dir: Path::new("/media dir"),
-            ..options()
-        };
-
-        let rendered = render_cards(&mut col, &cards, None, &options).unwrap();
+        let rendered = render_cards(&mut col, &cards, None, &options()).unwrap();
 
         assert_eq!(rendered.len(), 2);
         let first = &rendered[0];
@@ -491,7 +500,11 @@ mod tests {
         assert!(qa(&first.front).ends_with("</style>hola"));
         assert!(qa(&first.back).ends_with("</style>hola\n\n<hr id=answer>\n\n<b>hello</b>"));
         assert!(first.front.contains(".card {"));
-        assert!(first.front.contains("<base href=\"file:///media%20dir/\">"));
+        assert!(
+            first
+                .front
+                .contains(&format!("<base href=\"{FILE_ROOT}media%20dir/\">"))
+        );
         assert!(rendered[1].front.contains("<body class=\"card card2 "));
         assert!(qa(&rendered[1].front).ends_with("</style><b>hello</b>"));
         assert!(first.warnings.is_empty());
@@ -544,14 +557,8 @@ mod tests {
     fn a_block_with_a_nid_renders_the_edit_through_the_existing_card() {
         let mut col = CollectionBuilder::default().build().unwrap();
         let cards = add_basic(&mut col, "Basic", "old", "a");
-        let shown = crate::cards::show(&mut col, cards[0]).unwrap();
-        let nid = col
-            .storage
-            .get_card(CardId(cards[0]))
-            .unwrap()
-            .unwrap()
-            .note_id();
-        let text = format!("# nid: {}\n{}", nid.0, shown.replace("old", "new"));
+        let exported = crate::cards::export(&mut col, &[CardId(cards[0])]).unwrap();
+        let text = exported.replace("old", "new");
         let mut tmpl = (*col.get_notetype_by_name("Basic").unwrap().unwrap()).clone();
         tmpl.templates[0].config.q_format = "{{Front}} {{CardID}}".into();
         col.update_notetype(&mut tmpl, false).unwrap();
@@ -559,8 +566,10 @@ mod tests {
         let rendered = render_notes(&mut col, &text, None, &options()).unwrap();
 
         assert!(qa(&rendered[0].front).ends_with(&format!("</style>new {}", cards[0])));
-        let note = col.storage.get_note(nid).unwrap().unwrap();
-        assert_eq!(note.fields()[0], "old");
+        assert_eq!(
+            crate::cards::export(&mut col, &[CardId(cards[0])]).unwrap(),
+            exported
+        );
     }
 
     #[test]
@@ -725,11 +734,9 @@ mod tests {
 
         let rendered = &render_cards(&mut col, &cards, None, &options()).unwrap()[0];
         assert!(rendered.needs_mathjax);
-        assert!(
-            rendered
-                .front
-                .contains("<script src=\"file:///out/mathjax/tex-chtml-full.js\"></script>")
-        );
+        assert!(rendered.front.contains(&format!(
+            "<script src=\"{FILE_ROOT}out/mathjax/tex-chtml-full.js\"></script>"
+        )));
 
         let cards = add_basic(&mut col, "Basic", "plain", "plain");
         let rendered = &render_cards(&mut col, &cards, None, &options()).unwrap()[0];

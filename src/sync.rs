@@ -32,7 +32,8 @@ pub struct SyncNote {
     pub block: usize,
     pub note_id: Option<i64>,
     pub notetype: String,
-    pub deck: String,
+    /// None leaves an existing note's cards in their current decks.
+    pub deck: Option<String>,
     pub tags: Vec<String>,
     pub fields: Vec<(String, String)>,
 }
@@ -52,10 +53,10 @@ pub fn parse_sync_file(text: &str) -> Result<Vec<SyncNote>> {
             .notetype
             .or_else(|| first.map(|f| f.notetype.clone()))
             .with_context(|| format!("note {n}: no `# notetype:` header"))?;
-        let deck = parsed
-            .deck
-            .or_else(|| first.map(|f| f.deck.clone()))
-            .with_context(|| format!("note {n}: no `# deck:` header"))?;
+        let deck = parsed.deck.or_else(|| first.and_then(|f| f.deck.clone()));
+        if parsed.note_id.is_none() && deck.is_none() {
+            bail!("note {n}: no `# deck:` header for new note");
+        }
         let tags = parsed
             .tags
             .or_else(|| first.map(|f| f.tags.clone()))
@@ -96,13 +97,20 @@ pub enum SyncOutcome {
 }
 
 /// A note that passed validation, ready to write.
-enum Prepared {
-    New(Note),
-    Existing { note: Note, changed: bool },
+enum Prepared<'a> {
+    New {
+        note: Note,
+        deck: &'a str,
+    },
+    Existing {
+        note: Note,
+        changed: bool,
+        deck: Option<&'a str>,
+    },
 }
 
 /// Add or update every note in `notes`. Notes with a `# nid:` update that
-/// note (fields, tags, and which deck its cards are in); notes without one
+/// note (fields, tags, and optionally its cards' deck); notes without one
 /// are added. Notes deleted from the file are left alone in Anki.
 ///
 /// Everything is validated before anything is written — notetypes exist,
@@ -144,8 +152,11 @@ pub fn sync(
             }
         };
 
-        let deck = sync_note.deck.as_str();
-        if !deck_ids.contains_key(deck) && !missing_decks.contains(deck) {
+        let deck = sync_note.deck.as_deref();
+        if let Some(deck) = deck
+            && !deck_ids.contains_key(deck)
+            && !missing_decks.contains(deck)
+        {
             if let Some(id) = normal_deck_id(col, deck)? {
                 deck_ids.insert(deck, id);
             } else if create_decks {
@@ -190,15 +201,21 @@ pub fn sync(
                     .zip(original.fields())
                     .any(|(a, b)| a != b && !(normalize && a.nfc().eq(b.chars())));
                 let changed = fields_changed || !same_tags(&note.tags, &original.tags);
-                prepared.push(Prepared::Existing { note, changed });
+                prepared.push(Prepared::Existing {
+                    note,
+                    changed,
+                    deck,
+                });
             }
             None => {
+                let deck =
+                    deck.with_context(|| format!("note {n}: no `# deck:` header for new note"))?;
                 let mut note = Note::new(&notetype);
                 set_fields(&mut note, &notetype, &sync_note.fields)
                     .with_context(|| format!("note {n}"))?;
                 note.tags = sync_note.tags.clone();
                 validate_new_note(col, &note, options).with_context(|| format!("note {n}"))?;
-                prepared.push(Prepared::New(note));
+                prepared.push(Prepared::New { note, deck });
             }
         }
     }
@@ -208,17 +225,20 @@ pub fn sync(
     }
 
     let mut outcomes = Vec::with_capacity(prepared.len());
-    for (item, source) in prepared.into_iter().zip(notes) {
-        let deck_id = deck_ids[source.deck.as_str()];
+    for item in prepared {
         let outcome = match item {
-            Prepared::New(note) => {
-                add_prepared(col, note, deck_id, options).map(|added| SyncOutcome::Added {
+            Prepared::New { note, deck } => {
+                add_prepared(col, note, deck_ids[deck], options).map(|added| SyncOutcome::Added {
                     note_id: added.note_id,
                     card_count: added.card_count,
                     duplicate_of: added.duplicate_of,
                 })
             }
-            Prepared::Existing { mut note, changed } => (|| -> Result<SyncOutcome> {
+            Prepared::Existing {
+                mut note,
+                changed,
+                deck,
+            } => (|| -> Result<SyncOutcome> {
                 let duplicate_of = if changed {
                     let duplicates = check_duplicate(col, &note)?;
                     col.update_note(&mut note)?;
@@ -226,6 +246,7 @@ pub fn sync(
                 } else {
                     Vec::new()
                 };
+                let deck_id = deck.map(|name| deck_ids[name]);
                 let moved = move_cards(col, note.id, deck_id).with_context(|| {
                     if changed {
                         format!("updated note {}, but failed to move its cards", note.id)
@@ -268,9 +289,12 @@ fn same_tags(a: &[String], b: &[String]) -> bool {
     normalize(a) == normalize(b)
 }
 
-/// Move any of `note_id`'s cards not already in `deck_id` there. Returns
+/// Move cards only when a deck was specified or inherited. Returns
 /// whether anything moved.
-fn move_cards(col: &mut Collection, note_id: NoteId, deck_id: DeckId) -> Result<bool> {
+fn move_cards(col: &mut Collection, note_id: NoteId, deck_id: Option<DeckId>) -> Result<bool> {
+    let Some(deck_id) = deck_id else {
+        return Ok(false);
+    };
     let to_move: Vec<_> = col
         .storage
         .all_cards_of_note(note_id)?
@@ -336,7 +360,7 @@ mod tests {
         let text = "# notetype: Basic\n# deck: A\n# tags: x y\n\n## Front\n1\n\n## Back\n1\n\n---\n# deck: B\n\n## Front\n2\n\n## Back\n2\n";
         let notes = parse_sync_file(text).unwrap();
         assert_eq!(notes[1].notetype, "Basic");
-        assert_eq!(notes[1].deck, "B");
+        assert_eq!(notes[1].deck.as_deref(), Some("B"));
         assert_eq!(notes[1].tags, vec!["x".to_string(), "y".to_string()]);
         assert_eq!(notes[1].block, 1);
     }
@@ -345,6 +369,79 @@ mod tests {
     fn requires_a_notetype_and_deck() {
         let err = parse_sync_file("# notetype: Basic\n\n## Front\nq\n\n## Back\na\n").unwrap_err();
         assert!(err.to_string().contains("no `# deck:` header"));
+    }
+
+    #[test]
+    fn export_round_trips_mixed_notes_once_each_and_preserves_split_decks() {
+        let mut col = col_with_deck("Spanish");
+        let text = "# notetype: Basic (and reversed card)\n# deck: Spanish\n# tags: verb\u{a0}phrase\n\n\
+                    ## Front\nhablar\n\n## Back\n<b>to speak</b>\n\n\\---\n\\## heading\n\n\n\
+                    ---\n# notetype: Basic\n# tags: \n\n## Front\nhola\n\n## Back\nhello\n\n";
+        let (_, written) = sync_text(&mut col, text, false);
+        let mut cards = col.search_cards("", SortMode::NoOrder).unwrap();
+        let siblings = col.search_cards("front:hablar", SortMode::NoOrder).unwrap();
+        assert_eq!(siblings.len(), 2);
+        let other = col.get_or_create_normal_deck("Reverse").unwrap().id;
+        col.set_deck(&siblings[1..], other).unwrap();
+
+        cards.reverse();
+        cards.push(siblings[0]);
+        let exported = crate::cards::export(&mut col, &cards).unwrap();
+        assert_eq!(exported, written.replace("# deck: Spanish\n", ""));
+        let (outcomes, _) = sync_text(&mut col, &exported, false);
+        assert!(matches!(
+            outcomes.as_slice(),
+            [SyncOutcome::Unchanged { .. }, SyncOutcome::Unchanged { .. }]
+        ));
+
+        let edited = crate::cards::export(&mut col, &siblings[..1])
+            .unwrap()
+            .replace("to speak", "to talk")
+            .replace("# tags: verb\u{a0}phrase", "# tags: reviewed");
+        let (outcomes, _) = sync_text(&mut col, &edited, false);
+        assert!(matches!(outcomes.as_slice(), [SyncOutcome::Updated { .. }]));
+        assert_eq!(
+            col.search_cards("deck:Reverse", SortMode::NoOrder).unwrap(),
+            siblings[1..]
+        );
+        assert_eq!(
+            col.search_cards("tag:reviewed", SortMode::NoOrder)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(crate::cards::export(&mut col, &siblings).unwrap(), edited);
+
+        let with_new = format!("{exported}---\n## Front\nnew\n\n## Back\nx");
+        let err = parse_sync_file(&with_new).unwrap_err();
+        assert!(err.to_string().contains("note 3: no `# deck:` header"));
+    }
+
+    #[test]
+    fn syncing_an_export_leaves_filtered_cards_in_place() {
+        use anki::decks::Deck;
+        use anki::decks::NativeDeckName;
+
+        let mut col = col_with_deck("Spanish");
+        sync_text(&mut col, TWO_NOTES, false);
+        let mut deck = Deck::new_filtered();
+        deck.name = NativeDeckName::from_human_name("Cram");
+        col.add_deck(&mut deck).unwrap();
+        assert_eq!(col.rebuild_filtered_deck(deck.id).unwrap().output, 2);
+        let cards = col.search_cards("deck:Cram", SortMode::NoOrder).unwrap();
+        let exported = crate::cards::export(&mut col, &cards).unwrap();
+        sync_text(&mut col, &exported.replace("hello", "hi"), false);
+        assert_eq!(
+            col.search_cards("deck:Cram", SortMode::NoOrder).unwrap(),
+            cards
+        );
+        col.empty_filtered_deck(deck.id).unwrap();
+        assert_eq!(
+            col.search_cards("deck:Spanish", SortMode::NoOrder)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -442,9 +539,9 @@ mod tests {
         col.add_deck(&mut filtered).unwrap();
         let (_, written) = sync_text(&mut col, TWO_NOTES, false);
         let mut notes = parse_sync_file(&written.replace("hello", "changed")).unwrap();
-        notes[0].deck = "New".into();
+        notes[0].deck = Some("New".into());
         for name in ["Filtered", "Filtered::Child"] {
-            notes[1].deck = name.into();
+            notes[1].deck = Some(name.into());
             let err = sync(&mut col, &notes, true, Default::default()).unwrap_err();
             assert!(err.to_string().contains("filtered"));
             assert!(col.get_deck_id("New").unwrap().is_none());

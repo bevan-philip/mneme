@@ -68,14 +68,35 @@ pub fn show(col: &mut Collection, card_id: i64) -> Result<String> {
         .storage
         .get_card(CardId(card_id))?
         .with_context(|| format!("no such card: {card_id}"))?;
+    show_note(col, card.note_id())
+}
+
+fn show_note(col: &mut Collection, id: NoteId) -> Result<String> {
     let note = col
         .storage
-        .get_note(card.note_id())?
+        .get_note(id)?
         .context("card references a missing note")?;
     let notetype = col
         .get_notetype(note.notetype_id)?
         .context("note references a missing notetype")?;
     Ok(render_note_file(&note, &notetype))
+}
+
+/// A deck belongs to a card, so even selecting one card doesn't tell us
+/// where its siblings belong. Leave placement out of a note export.
+pub fn export(col: &mut Collection, cards: &[CardId]) -> Result<String> {
+    if cards.is_empty() {
+        bail!("no cards matched; nothing exported");
+    }
+    let mut out = String::new();
+    for id in note_ids(col, cards)? {
+        if !out.is_empty() {
+            writeln!(out, "{NOTE_DELIMITER}").unwrap();
+        }
+        writeln!(out, "# nid: {id}").unwrap();
+        out.push_str(&show_note(col, id)?);
+    }
+    Ok(out)
 }
 
 /// Parse `file_text` (as produced by `show`) and apply it to the note behind
@@ -320,7 +341,15 @@ pub(crate) fn parse_note_file(text: &str) -> Result<ParsedNoteFile> {
                     .with_context(|| format!("`# nid:` is not a note id: {rest}"))?,
             );
         } else if let Some(rest) = line.strip_prefix("# tags:") {
-            parsed.tags = Some(rest.split_whitespace().map(str::to_string).collect());
+            // rslib's tags::is_tag_separator uses spaces and ideographic
+            // spaces. Other Unicode whitespace can be part of a stored tag.
+            // Keep accepting tabs as separators in hand-written files.
+            parsed.tags = Some(
+                rest.split([' ', '\u{3000}', '\t'])
+                    .filter(|tag| !tag.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            );
         }
     }
 
