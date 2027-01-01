@@ -30,45 +30,75 @@ use crate::cards::validate_new_note;
 pub struct SyncNote {
     /// Index of this note's block in `note_block_spans`, for id write-back.
     pub block: usize,
+    pub line: usize,
+    inherited_from: Option<usize>,
     pub note_id: Option<i64>,
     pub notetype: String,
     /// None leaves an existing note's cards in their current decks.
     pub deck: Option<String>,
-    pub tags: Vec<String>,
+    pub tags: Option<Vec<String>>,
     pub fields: Vec<(String, String)>,
 }
 
 /// Parse a `cards sync` file into notes with resolved headers. Pure.
 pub fn parse_sync_file(text: &str) -> Result<Vec<SyncNote>> {
+    parse_blocks(text, true)
+}
+
+/// Preview also accepts the deckless output of cards show.
+pub(crate) fn parse_blocks(text: &str, require_deck: bool) -> Result<Vec<SyncNote>> {
     let mut notes: Vec<SyncNote> = Vec::new();
+    let mut errors = Vec::new();
+    let mut line = 1;
+    let mut n = 0;
+    let mut first_valid = false;
     for (block, span) in note_block_spans(text).into_iter().enumerate() {
         let chunk = &text[span];
+        let start = line;
+        line += chunk.lines().count() + 1;
         if chunk.trim().is_empty() {
             continue;
         }
-        let n = notes.len() + 1;
-        let parsed = parse_note_file(chunk).with_context(|| format!("note {n}"))?;
-        let first = notes.first();
-        let notetype = parsed
-            .notetype
-            .or_else(|| first.map(|f| f.notetype.clone()))
-            .with_context(|| format!("note {n}: no `# notetype:` header"))?;
-        let deck = parsed.deck.or_else(|| first.and_then(|f| f.deck.clone()));
-        if parsed.note_id.is_none() && deck.is_none() {
-            bail!("note {n}: no `# deck:` header for new note");
+        n += 1;
+        let start = start + chunk.lines().take_while(|l| l.trim().is_empty()).count();
+        // Never inherit a later block's headers if the first one is invalid.
+        let first = notes.first().filter(|_| first_valid);
+        let result = (|| -> Result<SyncNote> {
+            let parsed = parse_note_file(chunk)?;
+            let inherited_from = if parsed.notetype.is_none() {
+                first.map(|f| f.line)
+            } else {
+                None
+            };
+            let notetype = parsed
+                .notetype
+                .or_else(|| first.map(|f| f.notetype.clone()))
+                .context("no `# notetype:` header")?;
+            let deck = parsed.deck.or_else(|| first.and_then(|f| f.deck.clone()));
+            if require_deck && parsed.note_id.is_none() && deck.is_none() {
+                bail!("no `# deck:` header for new note");
+            }
+            Ok(SyncNote {
+                block,
+                line: start,
+                inherited_from,
+                note_id: parsed.note_id,
+                notetype,
+                deck,
+                tags: parsed.tags.or_else(|| first.and_then(|f| f.tags.clone())),
+                fields: parsed.fields,
+            })
+        })();
+        if n == 1 {
+            first_valid = result.is_ok();
         }
-        let tags = parsed
-            .tags
-            .or_else(|| first.map(|f| f.tags.clone()))
-            .unwrap_or_default();
-        notes.push(SyncNote {
-            block,
-            note_id: parsed.note_id,
-            notetype,
-            deck,
-            tags,
-            fields: parsed.fields,
-        });
+        match result {
+            Ok(note) => notes.push(note),
+            Err(err) => errors.push(format!("line {start}, note {n}: {err:#}")),
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
     }
     if notes.is_empty() {
         bail!("no `## FieldName` sections found");
@@ -76,8 +106,23 @@ pub fn parse_sync_file(text: &str) -> Result<Vec<SyncNote>> {
     Ok(notes)
 }
 
+impl SyncNote {
+    pub(crate) fn apply_fields(&self, note: &mut Note, nt: &Notetype) -> Result<()> {
+        if let Err(err) = set_fields(note, nt, &self.fields) {
+            if let Some(line) = self.inherited_from {
+                bail!(
+                    "{err:#}. Inherited `# notetype: {}` from the first note (line {line}). To override it, add a `# notetype:` header to this block",
+                    self.notetype
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
 /// The outcome of syncing one note.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SyncOutcome {
     Added {
         note_id: i64,
@@ -92,7 +137,7 @@ pub enum SyncOutcome {
         note_id: i64,
     },
     Failed {
-        error: String,
+        error: anyhow::Error,
     },
 }
 
@@ -134,90 +179,97 @@ pub fn sync(
     let normalize = col.get_config_bool(BoolKey::NormalizeNoteText);
     let mut prepared = Vec::with_capacity(notes.len());
 
+    let mut errors = Vec::new();
     for (idx, sync_note) in notes.iter().enumerate() {
         let n = idx + 1;
-        let notetype = match notetypes.get(sync_note.notetype.as_str()) {
-            Some(nt) => nt.clone(),
-            None => {
-                let nt = col
-                    .get_notetype_by_name(&sync_note.notetype)?
-                    .with_context(|| {
-                        format!(
-                            "note {n}: no such notetype: {} (see `notetypes list`)",
-                            sync_note.notetype
-                        )
-                    })?;
-                notetypes.insert(&sync_note.notetype, nt.clone());
-                nt
-            }
-        };
+        let result = (|| -> Result<Prepared<'_>> {
+            let notetype = match notetypes.get(sync_note.notetype.as_str()) {
+                Some(nt) => nt.clone(),
+                None => {
+                    let nt = col
+                        .get_notetype_by_name(&sync_note.notetype)?
+                        .with_context(|| {
+                            format!(
+                                "no such notetype: {} (see `notetypes list`)",
+                                sync_note.notetype
+                            )
+                        })?;
+                    notetypes.insert(&sync_note.notetype, nt.clone());
+                    nt
+                }
+            };
 
-        let deck = sync_note.deck.as_deref();
-        if let Some(deck) = deck
-            && !deck_ids.contains_key(deck)
-            && !missing_decks.contains(deck)
-        {
-            if let Some(id) = normal_deck_id(col, deck)? {
-                deck_ids.insert(deck, id);
-            } else if create_decks {
-                // rslib can't create children under a filtered deck either.
-                let mut path = deck;
-                while let Some((parent, _)) = path.rsplit_once("::") {
-                    if normal_deck_id(col, parent)?.is_some() {
-                        break;
+            let deck = sync_note.deck.as_deref();
+            if let Some(deck) = deck
+                && !deck_ids.contains_key(deck)
+                && !missing_decks.contains(deck)
+            {
+                if let Some(id) = normal_deck_id(col, deck)? {
+                    deck_ids.insert(deck, id);
+                } else if create_decks {
+                    // rslib can't create children under a filtered deck either.
+                    let mut path = deck;
+                    while let Some((parent, _)) = path.rsplit_once("::") {
+                        if normal_deck_id(col, parent)?.is_some() {
+                            break;
+                        }
+                        path = parent;
                     }
-                    path = parent;
+                    missing_decks.insert(deck);
+                } else {
+                    bail!("no such deck: {deck} (pass --create-deck to create it)");
                 }
-                missing_decks.insert(deck);
-            } else {
-                bail!("note {n}: no such deck: {deck} (pass --create-deck to create it)");
             }
-        }
 
-        match sync_note.note_id {
-            Some(id) => {
-                if let Some(first) = seen_ids.insert(id, n) {
-                    bail!("notes {first} and {n} both specify # nid: {id}");
+            match sync_note.note_id {
+                Some(id) => {
+                    if let Some(first) = seen_ids.insert(id, n) {
+                        bail!("notes {first} and {n} both specify # nid: {id}");
+                    }
+                    let original = col
+                        .storage
+                        .get_note(NoteId(id))?
+                        .with_context(|| format!("no such note: {id}"))?;
+                    if original.notetype_id != notetype.id {
+                        bail!(
+                            "note {id} is not a `{}` note (use `cards change-notetype` to move it to another notetype)",
+                            notetype.name
+                        );
+                    }
+                    let mut note = original.clone();
+                    sync_note.apply_fields(&mut note, &notetype)?;
+                    note.tags = sync_note.tags.clone().unwrap_or_default();
+                    // rslib stores NFC when enabled; don't mark an unchanged file as
+                    // edited on every sync just because its accents are decomposed.
+                    let fields_changed = note
+                        .fields()
+                        .iter()
+                        .zip(original.fields())
+                        .any(|(a, b)| a != b && !(normalize && a.nfc().eq(b.chars())));
+                    let changed = fields_changed || !same_tags(&note.tags, &original.tags);
+                    Ok(Prepared::Existing {
+                        note,
+                        changed,
+                        deck,
+                    })
                 }
-                let original = col
-                    .storage
-                    .get_note(NoteId(id))?
-                    .with_context(|| format!("note {n}: no such note: {id}"))?;
-                if original.notetype_id != notetype.id {
-                    bail!(
-                        "note {n}: note {id} is not a `{}` note (use `cards change-notetype` to move it to another notetype)",
-                        notetype.name
-                    );
+                None => {
+                    let deck = deck.context("no `# deck:` header for new note")?;
+                    let mut note = Note::new(&notetype);
+                    sync_note.apply_fields(&mut note, &notetype)?;
+                    note.tags = sync_note.tags.clone().unwrap_or_default();
+                    validate_new_note(col, &note, options)?;
+                    Ok(Prepared::New { note, deck })
                 }
-                let mut note = original.clone();
-                set_fields(&mut note, &notetype, &sync_note.fields)
-                    .with_context(|| format!("note {n}"))?;
-                note.tags = sync_note.tags.clone();
-                // rslib stores NFC when enabled; don't mark an unchanged file as
-                // edited on every sync just because its accents are decomposed.
-                let fields_changed = note
-                    .fields()
-                    .iter()
-                    .zip(original.fields())
-                    .any(|(a, b)| a != b && !(normalize && a.nfc().eq(b.chars())));
-                let changed = fields_changed || !same_tags(&note.tags, &original.tags);
-                prepared.push(Prepared::Existing {
-                    note,
-                    changed,
-                    deck,
-                });
             }
-            None => {
-                let deck =
-                    deck.with_context(|| format!("note {n}: no `# deck:` header for new note"))?;
-                let mut note = Note::new(&notetype);
-                set_fields(&mut note, &notetype, &sync_note.fields)
-                    .with_context(|| format!("note {n}"))?;
-                note.tags = sync_note.tags.clone();
-                validate_new_note(col, &note, options).with_context(|| format!("note {n}"))?;
-                prepared.push(Prepared::New { note, deck });
-            }
+        })();
+        match result {
+            Ok(item) => prepared.push(item),
+            Err(err) => errors.push(format!("line {}, note {n}: {err:#}", sync_note.line)),
         }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
     }
 
     for deck in missing_decks {
@@ -264,11 +316,7 @@ pub fn sync(
                 })
             })(),
         };
-        outcomes.push(
-            outcome.unwrap_or_else(|err: anyhow::Error| SyncOutcome::Failed {
-                error: format!("{err:#}"),
-            }),
-        );
+        outcomes.push(outcome.unwrap_or_else(|error| SyncOutcome::Failed { error }));
     }
     Ok(outcomes)
 }
@@ -361,8 +409,30 @@ mod tests {
         let notes = parse_sync_file(text).unwrap();
         assert_eq!(notes[1].notetype, "Basic");
         assert_eq!(notes[1].deck.as_deref(), Some("B"));
-        assert_eq!(notes[1].tags, vec!["x".to_string(), "y".to_string()]);
+        assert_eq!(notes[1].tags, Some(vec!["x".to_string(), "y".to_string()]));
         assert_eq!(notes[1].block, 1);
+    }
+
+    #[test]
+    fn collects_field_and_note_errors_with_their_source_lines_before_creating_decks() {
+        let mut col = CollectionBuilder::default().build().unwrap();
+        let text = "# notetype: Basic\n# deck: New\n## Front\nQ\n\n## Back\nA\n\n---\n\n## Text\nbad\n\n---\n# nid: 12345\n## Front\nQ\n\n## Back\nB";
+        let notes = parse_sync_file(&text.replace('\n', "\r\n")).unwrap();
+        let err = sync(&mut col, &notes, true, Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 11, note 2: fields"), "{err}");
+        assert!(err.contains("Inherited `# notetype: Basic` from the first note (line 1)"));
+        assert!(err.contains("line 15, note 3: no such note: 12345"));
+        assert!(col.get_deck_id("New").unwrap().is_none());
+        assert!(col.search_notes_unordered("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reports_each_malformed_block_without_inheriting_from_a_later_note() {
+        let err=parse_sync_file("# nid: oops\n## Text\nA\n\n---\n# notetype: Basic\n# deck: Default\n## Front\nQ\n\n---\n## Front\nB").unwrap_err().to_string();
+        assert!(err.contains("line 1, note 1"));
+        assert!(err.contains("line 12, note 3: no `# notetype:` header"));
     }
 
     #[test]
@@ -669,7 +739,7 @@ mod tests {
         .unwrap();
         assert!(outcomes.iter().all(|o| matches!(
             o,
-            SyncOutcome::Failed { error } if error.starts_with("duplicate of note ")
+            SyncOutcome::Failed { error } if error.to_string().starts_with("duplicate of note ")
         )));
         let outcomes = sync(&mut col, &notes, false, Default::default()).unwrap();
         assert!(outcomes.iter().all(|o| matches!(

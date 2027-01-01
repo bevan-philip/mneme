@@ -85,7 +85,10 @@ impl Command {
                 MediaCommand::Check { .. } => true,
             },
             Command::Cards { command } => match command {
-                CardsCommand::Show { .. } | CardsCommand::Render { .. } => false,
+                CardsCommand::Show { .. } | CardsCommand::Render(_) | CardsCommand::Check(_) => {
+                    false
+                }
+                CardsCommand::Sync { dry_run, .. } => !dry_run,
                 // Searching can unbury yesterday's cards (`card_state::rollover`).
                 CardsCommand::List { .. } => true,
                 CardsCommand::Info(cards) | CardsCommand::Export { cards, .. } => {
@@ -93,7 +96,6 @@ impl Command {
                 }
                 CardsCommand::Edit { .. }
                 | CardsCommand::Add { .. }
-                | CardsCommand::Sync { .. }
                 | CardsCommand::Suspend(_)
                 | CardsCommand::Unsuspend(_)
                 | CardsCommand::Bury(_)
@@ -223,6 +225,18 @@ pub enum CardsCommand {
     List {
         /// Anki search query; matches every card when omitted
         search: Option<String>,
+        /// Comma-separated columns in output order. Modified is the card's
+        /// last modification time in Unix seconds. Queue and flag are Anki numbers.
+        #[arg(
+            long,
+            value_enum,
+            value_delimiter = ',',
+            default_value = "id,deck,notetype,question"
+        )]
+        columns: Vec<Column>,
+        /// Print a JSON array of objects instead of tab-separated rows
+        #[arg(long)]
+        json: bool,
     },
     /// Dump a card's underlying note as an editable text file, since a
     /// card's content is really its note's fields (raw HTML) rendered
@@ -297,53 +311,26 @@ pub enum CardsCommand {
     /// each note is synced independently. Notes removed from the file are
     /// left alone in Anki.
     Sync {
-        /// Note file to sync (same format as `cards add --input`)
-        #[arg(long)]
-        input: PathBuf,
-        /// Create any deck named in the file that doesn't exist yet
-        #[arg(long)]
-        create_deck: bool,
+        #[command(flatten)]
+        file: SyncInput,
         /// Don't write new note ids back into the file. Running again will
         /// try to add those notes again
         #[arg(long)]
         no_write_ids: bool,
-        /// Refuse to add a note that duplicates an existing one, as `cards
-        /// add --refuse-duplicates` does (edited notes are only warned about)
+        /// Simulate the sync on a temporary collection and report changes.
+        /// Neither the collection nor the input file is updated
         #[arg(long)]
-        refuse_duplicates: bool,
-        /// Confirm adding new cloze notes without a deletion, as in Anki's Add dialog
-        #[arg(long)]
-        allow_missing_cloze: bool,
+        dry_run: bool,
     },
+    /// Validate a note file and preview the changes (same as cards sync --dry-run)
+    Check(SyncInput),
     /// Render cards to HTML the way Anki's card previewer shows them: one
     /// `<name>-front.html` and one `<name>-back.html` per card, each a
     /// standalone page with the notetype's CSS, media linked from the
     /// collection's media folder, and play buttons for audio. Nothing in the
     /// collection is changed. Pages with math (`\(` or `\[`) typeset it with
     /// a bundled MathJax, written to `<output-dir>/mathjax/`
-    Render {
-        /// Card ids, as printed by `cards list`
-        #[arg(required_unless_present = "input")]
-        card_ids: Vec<i64>,
-        /// Render the cards the notes in this note file (as `cards show`,
-        /// `cards add --input` or `cards sync` read) would have, without
-        /// adding or changing anything. Blocks with a `# nid:` render as
-        /// that note would after the edit
-        #[arg(long, conflicts_with = "card_ids")]
-        input: Option<PathBuf>,
-        /// Render through the templates and CSS in this file (`notetypes
-        /// show --full` format, same rules as `notetypes edit`) instead of
-        /// the stored ones, without changing the notetype
-        #[arg(long)]
-        templates: Option<PathBuf>,
-        /// Directory to write the HTML files into, created if missing
-        #[arg(long)]
-        output_dir: PathBuf,
-        /// Render as desktop's dark theme shows cards: the `nightMode`
-        /// classes card CSS can style, and Anki's dark colours
-        #[arg(long)]
-        night_mode: bool,
-    },
+    Render(RenderArgs),
     /// Show cards' scheduling and review history, like Anki's Card Info
     Info(CardSelection),
     /// Suspend cards, like Anki's browser
@@ -456,4 +443,137 @@ pub struct CardSelection {
     /// `deck:Spanish tag:leech`)
     #[arg(long, conflicts_with = "card_ids")]
     pub search: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Column {
+    Id,
+    Nid,
+    Deck,
+    Notetype,
+    Question,
+    Modified,
+    Flag,
+    Queue,
+}
+
+#[derive(Args)]
+pub struct SyncInput {
+    /// Note file to sync (same format as cards add --input)
+    #[arg(long)]
+    pub input: PathBuf,
+    /// Create missing decks (only on the temporary collection when previewing)
+    #[arg(long)]
+    pub create_deck: bool,
+    /// Refuse new duplicates. Edited notes are only warned about
+    #[arg(long)]
+    pub refuse_duplicates: bool,
+    /// Confirm adding new cloze notes without a deletion, as in Anki's Add dialog
+    #[arg(long)]
+    pub allow_missing_cloze: bool,
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("png").args(["screenshots","contact_sheet"]).multiple(true)))]
+pub struct RenderArgs {
+    /// Card ids, as printed by `cards list`
+    #[arg(required_unless_present = "input")]
+    pub card_ids: Vec<i64>,
+    /// Render the cards the notes in this note file (as `cards show`,
+    /// `cards add --input` or `cards sync` read) would have, without
+    /// adding or changing anything. Blocks with a `# nid:` render as
+    /// that note would after the edit
+    #[arg(long, conflicts_with = "card_ids")]
+    pub input: Option<PathBuf>,
+    /// Render through the templates and CSS in this file (`notetypes
+    /// show --full` format, same rules as `notetypes edit`) instead of
+    /// the stored ones, without changing the notetype
+    #[arg(long)]
+    pub templates: Option<PathBuf>,
+    /// Directory to write the HTML files into, created if missing
+    #[arg(long)]
+    pub output_dir: PathBuf,
+    /// Render as desktop's dark theme shows cards: the `nightMode`
+    /// classes card CSS can style, and Anki's dark colours
+    #[arg(long)]
+    pub night_mode: bool,
+
+    /// Allow missing decks in --input by creating them on a temporary copy only
+    #[arg(long, requires = "input", conflicts_with = "card_ids")]
+    pub create_deck: bool,
+    /// Write both light and night subdirectories
+    #[arg(long, conflicts_with = "night_mode")]
+    pub both_themes: bool,
+    /// Capture each side at 480x760 as a PNG in headless Chromium. Only preview trusted cards
+    #[arg(long)]
+    pub screenshots: bool,
+    /// Capture labelled PNG grids of fronts and backs in headless Chromium.
+    /// Labels warn about viewport overflow, missing images and math errors.
+    /// Only preview trusted cards
+    #[arg(long)]
+    pub contact_sheet: bool,
+    /// Path to Chrome, Chromium or Edge for PNG capture
+    #[arg(long, requires = "png")]
+    pub browser: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_sync_declares_a_collection_write() {
+        for (command, flags, write) in [
+            ("sync", vec![], true),
+            ("sync", vec!["--dry-run"], false),
+            ("check", vec![], false),
+        ] {
+            let cli = Cli::try_parse_from(
+                [
+                    "mneme-anki",
+                    "cards",
+                    command,
+                    "--input",
+                    "notes.md",
+                    "--refuse-duplicates",
+                    "--create-deck",
+                ]
+                .into_iter()
+                .chain(flags),
+            )
+            .unwrap();
+            assert_eq!(cli.command.writes_collection(), write);
+        }
+    }
+
+    #[test]
+    fn validates_render_options_before_opening_the_collection() {
+        let parse = |flags: &[&str]| {
+            Cli::try_parse_from(
+                [
+                    "mneme-anki",
+                    "cards",
+                    "render",
+                    "--output-dir",
+                    "out",
+                    "123",
+                ]
+                .into_iter()
+                .chain(flags.iter().copied()),
+            )
+        };
+        assert!(parse(&["--browser", "chrome"]).is_err());
+        assert!(parse(&["--create-deck"]).is_err());
+        assert!(parse(&["--both-themes", "--night-mode"]).is_err());
+        assert!(
+            parse(&[
+                "--browser",
+                "chrome",
+                "--contact-sheet",
+                "--screenshots",
+                "--both-themes"
+            ])
+            .is_ok()
+        );
+    }
 }

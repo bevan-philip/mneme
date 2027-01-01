@@ -76,6 +76,34 @@ pub(crate) fn snapshot(col: &Collection, dir: &Path) -> Result<Collection> {
 
 /// Returns the damage found in what was backed up.
 fn backup_into(col: &Collection, dir: &Path) -> Result<Vec<String>> {
+    // rslib timestamps filenames to the second. Retry only a publish
+    // collision, with a new snapshot (maybe_backup marks its copy backed up).
+    retry_collision(
+        || backup_once(col, dir),
+        || std::thread::sleep(std::time::Duration::from_secs(1)),
+    )
+}
+
+fn retry_collision<T>(mut attempt: impl FnMut() -> Result<T>, wait: impl FnOnce()) -> Result<T> {
+    match attempt() {
+        Err(err) if err.is::<Collision>() => {
+            wait();
+            attempt()
+        }
+        result => result,
+    }
+}
+
+#[derive(Debug)]
+struct Collision(PathBuf);
+
+impl std::fmt::Display for Collision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "backup {} already exists", self.0.display())
+    }
+}
+
+fn backup_once(col: &Collection, dir: &Path) -> Result<Vec<String>> {
     let scratch = tempfile::tempdir_in(dir)?;
     let mut snapshot =
         snapshot(col, scratch.path()).context("failed to snapshot the collection")?;
@@ -138,10 +166,7 @@ fn publish(written: &Path, dir: &Path) -> Result<()> {
     let target = dir.join(written.file_name().context("backup has no filename")?);
     if let Err(err) = tempfile::TempPath::try_from_path(written)?.persist_noclobber(&target) {
         if err.error.kind() == std::io::ErrorKind::AlreadyExists {
-            anyhow::bail!(
-                "backup {} already exists; retry in a second",
-                target.display()
-            );
+            return Err(err.error).context(Collision(target));
         }
         return Err(err.error).with_context(|| format!("failed to publish {}", target.display()));
     }
@@ -171,8 +196,39 @@ mod tests {
         fs::write(&existing, b"previous backup").unwrap();
 
         let err = publish(&written.path(), dir.path()).unwrap_err();
+        assert!(err.is::<Collision>());
         assert!(err.to_string().contains("already exists"));
         assert_eq!(fs::read(existing).unwrap(), b"previous backup");
+    }
+
+    #[test]
+    fn retries_only_a_filename_collision_and_only_once() {
+        let mut count = 0;
+        let attempt = || {
+            count += 1;
+            if count == 1 {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+                    .context(Collision("prior".into()));
+            }
+            Ok(42)
+        };
+        assert_eq!(retry_collision(attempt, || {}).unwrap(), 42);
+        assert_eq!(count, 2);
+        let mut count = 0;
+        let error = retry_collision(
+            || -> Result<()> {
+                count += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+                    .context(Collision("prior".into()))
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(error.is::<Collision>());
+        assert_eq!(count, 2);
+        assert!(
+            retry_collision(|| -> Result<()> { anyhow::bail!("disk full") }, || panic!()).is_err()
+        );
     }
 
     #[test]

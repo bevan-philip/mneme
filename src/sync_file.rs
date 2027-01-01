@@ -12,15 +12,7 @@ use crate::cards::AddOptions;
 use crate::sync;
 use crate::sync::SyncOutcome;
 
-/// Check write-back before modifying Anki. Persist IDs before printing anything:
-/// even a broken stdout pipe shouldn't leave an apparently unsynced file.
-pub fn run(
-    col: &mut Collection,
-    input: &Path,
-    create_decks: bool,
-    write_ids: bool,
-    options: AddOptions,
-) -> Result<Vec<SyncOutcome>> {
+pub(crate) fn read_input(input: &Path) -> Result<(Vec<u8>, String, Vec<sync::SyncNote>)> {
     let bytes = fs::read(input).with_context(|| format!("failed to read {}", input.display()))?;
     let text = crate::decode_preserving_lines(&bytes)
         .with_context(|| format!("failed to decode {}", input.display()))?;
@@ -34,6 +26,19 @@ pub fn run(
         );
     }
     let notes = sync::parse_sync_file(&text)?;
+    Ok((bytes, text, notes))
+}
+
+/// Check write-back before modifying Anki. Persist IDs before printing anything:
+/// even a broken stdout pipe shouldn't leave an apparently unsynced file.
+pub fn run(
+    col: &mut Collection,
+    input: &Path,
+    create_decks: bool,
+    write_ids: bool,
+    options: AddOptions,
+) -> Result<Vec<SyncOutcome>> {
+    let (bytes, text, notes) = read_input(input)?;
     if !write_ids || notes.iter().all(|note| note.note_id.is_some()) {
         return sync::sync(col, &notes, create_decks, options);
     }

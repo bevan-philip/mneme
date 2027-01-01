@@ -1,16 +1,20 @@
 mod ankiweb;
 mod backup;
+mod browser;
+mod capture;
 mod card_info;
 mod card_state;
 mod cards;
 mod change_notetype;
 mod cli;
 mod decks;
+mod dry_run;
 mod integrity;
 mod media;
 mod notetypes;
 mod paths;
 mod prefs;
+mod preview;
 mod profile;
 mod render;
 mod scheduling;
@@ -250,8 +254,12 @@ fn run_cards_command(
     command: CardsCommand,
 ) -> Result<()> {
     match command {
-        CardsCommand::List { search } => {
-            let listing = cards::list_cards(col, search.as_deref().unwrap_or(""))?;
+        CardsCommand::List {
+            search,
+            columns,
+            json,
+        } => {
+            let listing = cards::list_cards(col, search.as_deref().unwrap_or(""), &columns, json)?;
             print!("{listing}");
         }
         CardsCommand::Show { card_id, output } => {
@@ -331,12 +339,24 @@ fn run_cards_command(
                 anyhow::bail!("provide either --field NAME=VALUE or --input FILE");
             }
         }
+        CardsCommand::Check(file)
+        | CardsCommand::Sync {
+            file,
+            dry_run: true,
+            ..
+        } => {
+            print!("{}", dry_run::report(col, &file)?);
+        }
         CardsCommand::Sync {
-            input,
-            create_deck,
+            file:
+                cli::SyncInput {
+                    input,
+                    create_deck,
+                    refuse_duplicates,
+                    allow_missing_cloze,
+                },
             no_write_ids,
-            refuse_duplicates,
-            allow_missing_cloze,
+            dry_run: false,
         } => {
             let options = cards::AddOptions {
                 refuse_duplicates,
@@ -370,7 +390,7 @@ fn run_cards_command(
                     sync::SyncOutcome::Unchanged { .. } => unchanged += 1,
                     sync::SyncOutcome::Failed { error } => {
                         failed += 1;
-                        println!("note {}: failed: {error}", idx + 1);
+                        println!("note {}: failed: {error:#}", idx + 1);
                     }
                 }
             }
@@ -383,49 +403,7 @@ fn run_cards_command(
                 anyhow::bail!("{failed} of {} note(s) failed to sync", outcomes.len());
             }
         }
-        CardsCommand::Render {
-            card_ids,
-            input,
-            templates,
-            output_dir,
-            night_mode,
-        } => {
-            let templates = templates
-                .as_deref()
-                .map(|path| notetypes::preview_notetype(col, &read_text(path)?))
-                .transpose()?;
-            let media_dir = std::path::absolute(paths::media_folder(collection_path))?;
-            let output_dir = std::path::absolute(&output_dir)?;
-            let mathjax_dir = output_dir.join("mathjax");
-            let options = render::PageOptions {
-                media_dir: &media_dir,
-                mathjax_dir: &mathjax_dir,
-                night_mode,
-            };
-            let rendered = match input {
-                Some(path) => {
-                    render::render_notes(col, &read_text(&path)?, templates.as_ref(), &options)?
-                }
-                None => render::render_cards(col, &card_ids, templates.as_ref(), &options)?,
-            };
-            std::fs::create_dir_all(&output_dir)
-                .with_context(|| format!("failed to create {}", output_dir.display()))?;
-            for card in &rendered {
-                for warning in &card.warnings {
-                    eprintln!("warning: {}: {warning}", card.name);
-                }
-                for (side, html) in [("front", &card.front), ("back", &card.back)] {
-                    let path = output_dir.join(format!("{}-{side}.html", card.name));
-                    std::fs::write(&path, html)
-                        .with_context(|| format!("failed to write {}", path.display()))?;
-                    println!("wrote {}", path.display());
-                }
-            }
-            if rendered.iter().any(|card| card.needs_mathjax) {
-                vendor::write_mathjax(&mathjax_dir)?;
-                println!("wrote {}", mathjax_dir.display());
-            }
-        }
+        CardsCommand::Render(args) => preview::run(col, collection_path, &args)?,
         CardsCommand::Info(cards) => {
             let card_ids =
                 card_state::resolve_cards(col, &cards.card_ids, cards.search.as_deref())?;
