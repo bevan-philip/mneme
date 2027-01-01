@@ -1755,6 +1755,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde-pickle",
+ "serde_json",
  "tempfile",
  "tokio",
  "unicode-normalization",

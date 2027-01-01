@@ -9,56 +9,96 @@ use anki::notes::NoteId;
 use anki::notetype::Notetype;
 use anki::search::SearchNode;
 use anki::search::SortMode;
-use anki::text::strip_html;
+use anki::text::html_to_text_line;
 use anki_proto::notes::note_fields_check_response::State as NoteFieldsState;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use clap::ValueEnum;
+use serde_json::Value;
+
+use crate::cli::Column;
 
 /// List every card matching `search` (Anki's own search syntax, e.g.
 /// `deck:Spanish tag:verb`; an empty string matches everything) as a
 /// tab-separated table.
-pub fn list_cards(col: &mut Collection, search: &str) -> Result<String> {
+pub fn list_cards(
+    col: &mut Collection,
+    search: &str,
+    columns: &[Column],
+    json: bool,
+) -> Result<String> {
     let card_ids = crate::card_state::search_cards(col, search, SortMode::NoOrder)?;
     let mut out = String::new();
+    let mut objects = Vec::new();
+    let need_question = columns.contains(&Column::Question);
     for cid in card_ids {
         let card = col
             .storage
             .get_card(cid)?
             .context("card disappeared mid-listing")?;
-        let deck = col
-            .get_deck(card.deck_id())?
-            .context("card references a missing deck")?;
-        let note = col
-            .storage
-            .get_note(card.note_id())?
-            .context("card references a missing note")?;
-        let notetype = col
-            .get_notetype(note.notetype_id)?
-            .context("note references a missing notetype")?;
-        let template = notetype.get_template(card.template_idx())?;
-        let rendered = col.render_card(&note, &card, &notetype, template, false, false)?;
-        let question = rendered.question();
-        let plain = strip_html(&question);
-        let preview = plain.lines().next().unwrap_or("");
-        writeln!(
-            out,
-            "{}\t{}\t{}\t{}",
-            cid,
-            sanitize_tsv_field(&deck.name.human_name()),
-            sanitize_tsv_field(&notetype.name),
-            sanitize_tsv_field(preview),
-        )
-        .unwrap();
+        // Metadata-only queries don't need to read note content or run templates.
+        let mut question = String::new();
+        let mut notetype = String::new();
+        if need_question || columns.contains(&Column::Notetype) {
+            let note = col
+                .storage
+                .get_note(card.note_id())?
+                .context("card references a missing note")?;
+            let nt = col
+                .get_notetype(note.notetype_id)?
+                .context("note references a missing notetype")?;
+            notetype = nt.name.clone();
+            if need_question {
+                let template = nt.get_template(card.template_idx())?;
+                let rendered = col.render_card(&note, &card, &nt, template, false, false)?;
+                // Match the browser's Question column, including multiline fronts.
+                question = html_to_text_line(&rendered.question(), true).into_owned();
+            }
+        }
+        let did = card.deck_id();
+        let proto = anki_proto::cards::Card::from(card);
+        let mut object = serde_json::Map::new();
+        for (index, column) in columns.iter().enumerate() {
+            let value = match column {
+                Column::Id => Value::from(cid.0),
+                Column::Nid => Value::from(proto.note_id),
+                Column::Deck => {
+                    let deck = col
+                        .get_deck(did)?
+                        .context("card references a missing deck")?;
+                    Value::from(deck.name.human_name())
+                }
+                Column::Notetype => Value::from(notetype.as_str()),
+                Column::Question => Value::from(question.as_str()),
+                Column::Modified => Value::from(proto.mtime_secs),
+                Column::Flag => Value::from(proto.flags & 7),
+                Column::Queue => Value::from(proto.queue),
+            };
+            if json {
+                let name = column.to_possible_value().unwrap();
+                object.insert(name.get_name().to_owned(), value);
+            } else {
+                if index > 0 {
+                    out.push('\t');
+                }
+                match value {
+                    Value::String(s) => out.push_str(&s.replace(['\t', '\n', '\r'], " ")),
+                    _ => write!(out, "{value}").unwrap(),
+                }
+            }
+        }
+        if json {
+            objects.push(object);
+        } else {
+            out.push('\n');
+        }
+    }
+    if json {
+        out = serde_json::to_string(&objects)?;
+        out.push('\n');
     }
     Ok(out)
-}
-
-/// Replace a literal tab with a space so every row of the tab-separated
-/// `cards list` output has exactly four columns, regardless of what the
-/// deck/notetype name or rendered question happens to contain.
-fn sanitize_tsv_field(field: &str) -> String {
-    field.replace('\t', " ")
 }
 
 /// Dump the note behind `card_id` as an editable text file (see
@@ -204,6 +244,18 @@ pub fn describe_duplicates(note_ids: &[i64]) -> String {
     )
 }
 
+/// Keep the ids available so a preview can identify duplicates within the file.
+#[derive(Debug)]
+pub(crate) struct RefusedDuplicates(pub Vec<i64>);
+
+impl std::fmt::Display for RefusedDuplicates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&describe_duplicates(&self.0))
+    }
+}
+
+impl std::error::Error for RefusedDuplicates {}
+
 /// A note `add` added.
 #[derive(Debug)]
 pub struct AddedNote {
@@ -246,7 +298,7 @@ pub(crate) fn add_prepared(
 ) -> Result<AddedNote> {
     let duplicate_of = check_duplicate(col, &note)?;
     if options.refuse_duplicates && !duplicate_of.is_empty() {
-        bail!("{}", describe_duplicates(&duplicate_of));
+        bail!(RefusedDuplicates(duplicate_of));
     }
     let card_count = col.add_note(&mut note, deck_id)?.output;
     Ok(AddedNote {
@@ -818,8 +870,30 @@ mod tests {
         )
         .unwrap();
         let cid = col.search_cards("", SortMode::NoOrder).unwrap()[0];
-        let listing = list_cards(&mut col, "").unwrap();
-        assert_eq!(listing, format!("{cid}\tDefault\tBasic\ta b\n"));
+        let listing = list_cards(
+            &mut col,
+            "",
+            &[Column::Id, Column::Deck, Column::Notetype, Column::Question],
+            false,
+        )
+        .unwrap();
+        assert_eq!(listing, format!("{cid}\tDefault\tBasic\ta b second line\n"));
+        col.set_card_flag(&[cid], 3).unwrap();
+        let columns = [Column::Nid, Column::Modified, Column::Queue, Column::Flag];
+        let rows: Value =
+            serde_json::from_str(&list_cards(&mut col, "", &columns, true).unwrap()).unwrap();
+        let row = &rows[0];
+        assert_eq!(
+            row["nid"],
+            col.storage.get_card(cid).unwrap().unwrap().note_id().0
+        );
+        assert_eq!(row["flag"], 3);
+        assert_eq!(row["queue"], 0);
+        assert!(row["modified"].as_i64().unwrap() > 0);
+        assert_eq!(
+            list_cards(&mut col, "nid:0", &columns, true).unwrap(),
+            "[]\n"
+        );
     }
 
     #[test]

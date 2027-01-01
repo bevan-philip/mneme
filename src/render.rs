@@ -19,11 +19,7 @@ use anyhow::Result;
 use anyhow::bail;
 use regex::Regex;
 
-use crate::cards::ParsedNoteFile;
 use crate::cards::normal_deck_id;
-use crate::cards::note_block_spans;
-use crate::cards::parse_note_file;
-use crate::cards::set_fields;
 
 use crate::vendor;
 
@@ -96,30 +92,16 @@ pub fn render_cards(
 /// a note: every template of a normal notetype (an empty front renders
 /// rslib's empty-card message, and is warned about), and for a cloze
 /// notetype each cloze number in the note, or cloze 1 if there are none.
-pub fn render_notes(
+pub fn render_blocks(
     col: &mut Collection,
-    text: &str,
+    notes: &[crate::sync::SyncNote],
     templates: Option<&Notetype>,
     options: &PageOptions,
 ) -> Result<Vec<RenderedCard>> {
-    let mut first: Option<ParsedNoteFile> = None;
     let mut rendered = vec![];
-    let blocks = note_block_spans(text)
-        .into_iter()
-        .map(|span| &text[span])
-        .filter(|block| !block.trim().is_empty());
-    for (idx, block) in blocks.enumerate() {
+    for (idx, parsed) in notes.iter().enumerate() {
         let n = idx + 1;
-        let mut parsed = parse_note_file(block).with_context(|| format!("note {n}"))?;
-        if let Some(first) = &first {
-            parsed.notetype = parsed.notetype.or_else(|| first.notetype.clone());
-            parsed.deck = parsed.deck.or_else(|| first.deck.clone());
-            parsed.tags = parsed.tags.or_else(|| first.tags.clone());
-        }
-        let notetype_name = parsed
-            .notetype
-            .as_deref()
-            .with_context(|| format!("note {n}: no `# notetype:` header"))?;
+        let notetype_name = &parsed.notetype;
         let notetype = col.get_notetype_by_name(notetype_name)?.with_context(|| {
             format!("note {n}: no such notetype: {notetype_name} (see `notetypes list`)")
         })?;
@@ -138,15 +120,16 @@ pub fn render_notes(
             }
             None => (Note::new(notetype), vec![]),
         };
-        set_fields(&mut note, notetype, &parsed.fields).with_context(|| format!("note {n}"))?;
+        parsed
+            .apply_fields(&mut note, notetype)
+            .with_context(|| format!("line {}, note {n}", parsed.line))?;
         if let Some(tags) = &parsed.tags {
             note.tags = tags.clone();
         }
         let destination = match &parsed.deck {
-            Some(deck) => Some(
-                normal_deck_id(col, deck)?
-                    .with_context(|| format!("note {n}: no such deck: {deck}"))?,
-            ),
+            Some(deck) => Some(normal_deck_id(col, deck)?.with_context(|| {
+                format!("note {n}: no such deck: {deck} (pass --create-deck to preview it)")
+            })?),
             None => None,
         };
 
@@ -169,7 +152,6 @@ pub fn render_notes(
             let name = format!("note{n}-card{}", ord + 1);
             rendered.push(render_one(col, name, &note, &card, notetype, options)?);
         }
-        first.get_or_insert(parsed);
     }
     if rendered.is_empty() {
         bail!("no `## FieldName` sections found");
@@ -370,7 +352,7 @@ fn media_base_url(media_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn escape_attribute(value: &str) -> String {
+pub(crate) fn escape_attribute(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -443,6 +425,20 @@ mod tests {
     } else {
         "file:///"
     };
+
+    fn render_notes(
+        col: &mut Collection,
+        text: &str,
+        templates: Option<&Notetype>,
+        options: &PageOptions<'_>,
+    ) -> Result<Vec<RenderedCard>> {
+        render_blocks(
+            col,
+            &crate::sync::parse_blocks(text, false)?,
+            templates,
+            options,
+        )
+    }
 
     fn options() -> PageOptions<'static> {
         PageOptions {
