@@ -88,7 +88,9 @@ impl Command {
                 CardsCommand::Show { .. } | CardsCommand::Render { .. } => false,
                 // Searching can unbury yesterday's cards (`card_state::rollover`).
                 CardsCommand::List { .. } => true,
-                CardsCommand::Info(cards) => cards.search.is_some(),
+                CardsCommand::Info(cards) | CardsCommand::Export { cards, .. } => {
+                    cards.search.is_some()
+                }
                 CardsCommand::Edit { .. }
                 | CardsCommand::Add { .. }
                 | CardsCommand::Sync { .. }
@@ -233,6 +235,17 @@ pub enum CardsCommand {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Export the selected cards' notes for batch editing. Each note appears
+    /// once, in note id order, with its # nid, notetype, tags and HTML fields.
+    /// Preview edits with `cards render --input` and apply with `cards sync
+    /// --input`. Deck headers are omitted so siblings can stay in different decks
+    Export {
+        #[command(flatten)]
+        cards: CardSelection,
+        /// Write to a new UTF-8 file instead of stdout
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Apply a note file (from `cards show`) back to a card
     Edit {
         /// Card id, as printed by `cards list`
@@ -278,6 +291,8 @@ pub enum CardsCommand {
     /// `# tags:` headers (later blocks inherit any the first block sets) and
     /// a `# nid:` header: blocks with a nid update that note, blocks without
     /// one are added and get their new nid written back into the file.
+    /// New notes require a deck. Existing notes keep their cards in place
+    /// if no deck is specified or inherited, as in `cards export` files.
     /// Each nid must be unique. The file is validated before writing, then
     /// each note is synced independently. Notes removed from the file are
     /// left alone in Anki.

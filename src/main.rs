@@ -20,6 +20,7 @@ mod sync_file;
 mod vendor;
 
 use std::io::Read as _;
+use std::io::Write as _;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -255,6 +256,22 @@ fn run_cards_command(
         }
         CardsCommand::Show { card_id, output } => {
             emit(&cards::show(col, card_id)?, output)?;
+        }
+        CardsCommand::Export { cards, output } => {
+            let ids = card_state::resolve_cards(col, &cards.card_ids, cards.search.as_deref())?;
+            let text = cards::export(col, &ids)?;
+            if let Some(path) = output {
+                // Don't overwrite a previous export that may contain pending edits.
+                let mut temp = tempfile::NamedTempFile::new_in(
+                    path.parent().context("missing output directory")?,
+                )?;
+                temp.write_all(text.as_bytes())?;
+                temp.persist_noclobber(&path)
+                    .with_context(|| format!("failed to create {}", path.display()))?;
+                println!("wrote {}", path.display());
+            } else {
+                print!("{text}");
+            }
         }
         CardsCommand::Edit { card_id, input } => {
             let text = read_text(&input)?;
@@ -590,6 +607,43 @@ fn open_error_to_anyhow(err: store::OpenError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_validates_selection_before_writing_and_never_clobbers_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let mut col = anki::collection::CollectionBuilder::default()
+            .build()
+            .unwrap();
+        let text = "# notetype: Basic\n# deck: Default\n## Front\nhola\n\n## Back\nhello";
+        let notes = sync::parse_sync_file(text).unwrap();
+        sync::sync(&mut col, &notes, false, Default::default()).unwrap();
+        let id = col
+            .search_cards("", anki::search::SortMode::NoOrder)
+            .unwrap()[0]
+            .to_string();
+        let mut export = |args: &[&str]| -> Result<()> {
+            let cli = Cli::try_parse_from(
+                ["mneme-anki", "cards", "export"]
+                    .into_iter()
+                    .chain(args.iter().copied())
+                    .chain(["--output", path.to_str().unwrap()]),
+            )?;
+            assert_eq!(cli.command.writes_collection(), args.contains(&"--search"));
+            let Command::Cards { command } = cli.command else {
+                unreachable!()
+            };
+            run_cards_command(&mut col, dir.path(), command)
+        };
+        assert!(export(&[&id, "123"]).is_err());
+        assert!(export(&["--search", "front:missing"]).is_err());
+        assert!(!path.exists());
+        export(&["--search", "front:hola"]).unwrap();
+        assert!(read_text(&path).unwrap().contains("## Front\nhola"));
+        std::fs::write(&path, "pending edits").unwrap();
+        assert!(export(&[&id]).is_err());
+        assert_eq!(read_text(&path).unwrap(), "pending edits");
+    }
 
     #[test]
     fn decodes_boms_and_crlf_to_plain_lf_text() {
