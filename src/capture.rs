@@ -84,7 +84,7 @@ fn sheet(theme: &str, cards: &[RenderedCard]) -> String {
     body{{margin:0;display:grid;grid-template-columns:repeat({}, {WIDTH}px);background:#263241;color:white}}
     header{{font:14px/{LABEL}px system-ui;padding:0 12px}}
     strong{{float:right;color:#ffc675}}
-    iframe{{display:block;border:0;width:{WIDTH}px;height:{HEIGHT}px}}
+    iframe{{display:block;border:0;width:{WIDTH}px;height:{HEIGHT}px;background:white}}
     </style><script>{}</script>"#,
         cards.len(),
         include_str!("sheet.js")
@@ -225,6 +225,15 @@ fn run_in_order<T: Sync, W>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparent_cards_have_the_white_backdrop_of_a_standalone_page() {
+        let html = sheet("light", &[]);
+        let (_, iframe) = html.split_once("iframe{").unwrap();
+        let (style, _) = iframe.split_once('}').unwrap();
+        assert!(style.contains("background:white"));
+    }
+
     #[test]
     fn labels_and_isolates_cards_on_both_sides() {
         let card = |name: &str| RenderedCard {
